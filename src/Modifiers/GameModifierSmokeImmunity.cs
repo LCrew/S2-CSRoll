@@ -42,6 +42,22 @@ public sealed class GameModifierSmokeImmunity : GameModifierBase
         _blockedEntityIndices.Clear();
     }
 
+    /// <summary>Smokes already up disappear for a new holder, and come back for one who lost it.</summary>
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots) => SetBlocked(slots, true);
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots) => SetBlocked(slots, false);
+
+    private void SetBlocked(IReadOnlyCollection<int> slots, bool blocked)
+    {
+        foreach (var viewer in PlayersIn(slots))
+        {
+            foreach (var entityIndex in _blockedEntityIndices)
+            {
+                viewer.ShouldBlockTransmitEntity(entityIndex, blocked);
+            }
+        }
+    }
+
     private HookResult OnSmokegrenadeDetonate(EventSmokegrenadeDetonate @event)
     {
         var entityIndex = (int)@event.EntityID;

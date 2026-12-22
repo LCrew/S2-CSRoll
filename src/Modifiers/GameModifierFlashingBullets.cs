@@ -32,8 +32,6 @@ namespace CSRoll.Modifiers;
 /// </summary>
 public sealed class GameModifierFlashingBullets : GameModifierBase
 {
-    private const float FlashMaxAlpha = 255f;
-
     private float? _rolledBlindChancePercent;
 
     private string RollText => _rolledBlindChancePercent is { } percent
@@ -80,7 +78,7 @@ public sealed class GameModifierFlashingBullets : GameModifierBase
         }
 
         var victim = Core.PlayerManager.GetPlayerFromPawn(ctx.Params.Entity.As<CBasePlayerPawn>());
-        if (victim is not { IsValid: true, IsAlive: true } || victim.PlayerPawn is not { IsValid: true } pawn)
+        if (victim is not { IsValid: true, IsAlive: true })
         {
             return;
         }
@@ -101,16 +99,6 @@ public sealed class GameModifierFlashingBullets : GameModifierBase
             return;
         }
 
-        var duration = Runtime.Config.FlashingBullets.BlindDurationSeconds;
-        var now = Core.Engine.GlobalVars.CurrentTime;
-
-        pawn.FlashDuration = duration;
-        pawn.FlashDurationUpdated();
-
-        pawn.FlashMaxAlpha = FlashMaxAlpha;
-        pawn.FlashMaxAlphaUpdated();
-
-        pawn.BlindStartTime.Value = now;
-        pawn.BlindUntilTime.Value = now + duration;
+        CSRollUtils.Blind(Core, victim, Runtime.Config.FlashingBullets.BlindDurationSeconds);
     }
 }

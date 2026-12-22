@@ -11,7 +11,7 @@ namespace CSRoll;
 /// Kept as an instance method (not static) for consistency with the rest of this plugin's
 /// lifecycle-scoped setup, even though no current factory below actually needs to capture instance
 /// state - TeleportOnReload/TeleportOnHit (Phase 1g) used to need _navMeshService, but no longer
-/// depend on NavMesh at all (see GameModifierTeleportNavMesh.cs).
+/// depend on NavMesh at all (see GameModifierTeleportOn.cs).
 /// </summary>
 public partial class CSRoll
 {

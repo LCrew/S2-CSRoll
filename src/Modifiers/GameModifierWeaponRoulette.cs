@@ -28,7 +28,7 @@ namespace CSRoll.Modifiers;
 /// that already drives the reroll timer and countdown HUD - so disabling this modifier stops the spin
 /// exactly the same way it stops everything else about it: unconditionally, with nothing left running.
 ///
-/// Bug fix: the landing frame used to call CSRollUtils.StripWeaponTypes/ItemServices.GiveItem
+/// Bug fix: the landing frame used to call CSRollUtils.StripWeaponTypesWithAmmo/ItemServices.GiveItem
 /// directly - outside GameModifierRemoveWeapons' own _grantInProgress guard, which exists
 /// specifically because this class's own CanAcquire.Pre hook blocks acquiring anything in
 /// TypesToStrip, including its own forced grant (see that hook's bug-fix comment). Goes through the
@@ -220,6 +220,16 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
         base.OnDisabled();
     }
 
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            ForgetSlot(slot);
+        }
+
+        base.OnSlotsRemoved(slots);
+    }
+
     protected override void GiveReplacementWeapons(IPlayer player)
     {
         if (_currentWeaponName.TryGetValue(player.Slot, out var weaponName))
@@ -367,7 +377,10 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
 
             var remaining = Math.Max(0f, _nextRerollTime - now);
             PublishGauge(player.Slot, spin.FinalWeaponName, remaining);
-            SetHud(player.Slot, BuildStatusHtml(spin.FinalWeaponName, remaining));
+            if (!Runtime.UsesCustomHud(player.Slot))
+            {
+                SetHud(player.Slot, BuildStatusHtml(spin.FinalWeaponName, remaining));
+            }
 
             if (Runtime.DebugMode)
             {
@@ -406,7 +419,11 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
         // instead of counting smoothly down to zero as the new weapon lands.
         var landingRemaining = Math.Max(0f, _nextRerollTime - Runtime.Config.WeaponRoulette.RerollIntervalSeconds - now);
         PublishGauge(player.Slot, randomName, landingRemaining);
-        SetHud(player.Slot, BuildStatusHtml(randomName, landingRemaining));
+        if (!Runtime.UsesCustomHud(player.Slot))
+        {
+            SetHud(player.Slot, BuildStatusHtml(randomName, landingRemaining));
+        }
+
         CSRollUtils.PlaySoundToPlayer(player, Runtime.Config.SpinReveal.TickSoundEventName, Runtime.Config.SpinReveal.TickSoundVolume);
 
         spin.FrameIndex++;
@@ -421,7 +438,7 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
         }
 
         // Stay off the center-HTML surface while the roll's own reveal owns it - see
-        // ModifierRuntime.IsModifierHudSuppressed. Only this persistent countdown is gated, not the
+        // GameModifierBase.WantsCentreText. Only this persistent countdown is gated, not the
         // spin frames in AdvanceSpin: the spin is a short one-off tied to real gameplay timing (the
         // weapon actually changes when it lands), and half-suppressing it would leave the animation
         // visibly truncated. This idle HUD is the one that would genuinely fight the reveal.
@@ -431,7 +448,7 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
         var remaining = Math.Max(0f, _nextRerollTime - now);
         PublishGauge(player.Slot, weaponName, remaining);
 
-        if (Runtime.IsModifierHudSuppressed)
+        if (!WantsCentreText(player.Slot))
         {
             return;
         }
@@ -471,11 +488,13 @@ public sealed class GameModifierWeaponRoulette : GameModifierRemoveWeapons
         SetGauge(slot, new HudGauge("Weapon Roulette", $"{friendlyName} · {secondsRemaining:0.0}s", 1f - Math.Clamp(secondsRemaining / interval, 0f, 1f)));
     }
 
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
+    private void OnClientDisconnected(IOnClientDisconnectedEvent @event) => ForgetSlot(@event.PlayerId);
+
+    private void ForgetSlot(int slot)
     {
-        _currentWeaponName.Remove(@event.PlayerId);
-        _lastHtmlUpdateTime.Remove(@event.PlayerId);
-        _spins.Remove(@event.PlayerId);
-        _pausedWhileDead.Remove(@event.PlayerId);
+        _currentWeaponName.Remove(slot);
+        _lastHtmlUpdateTime.Remove(slot);
+        _spins.Remove(slot);
+        _pausedWhileDead.Remove(slot);
     }
 }

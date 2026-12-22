@@ -15,11 +15,20 @@ public enum ModifierTier
     Gold,
 }
 
+/// <summary>Whether rolling a modifier helps the player, hurts them, or could go either way.</summary>
+public enum ModifierKind
+{
+    Good,
+    Mixed,
+    Bad,
+}
+
 /// <summary>
 /// Rarity tiers, CS case style. Every modifier has a built-in tier, which Rarity.Overrides in config
-/// can move. A pick chooses a tier by its weight among the tiers that have something to offer, then a
-/// modifier inside that tier uniformly - so a tier's weight is its share of every pick no matter how
-/// many modifiers it holds, which is what makes "Gold about once a map" hold as modifiers are added.
+/// can move, and a kind - good, mixed or bad. A pick first chooses the kind by its weight, then a tier
+/// by its weight among that kind's tiers, then a modifier inside it uniformly. The kind comes first
+/// because most bad modifiers are Mil-Spec, the heaviest tier: on tier weights alone they were the
+/// most common rolls of all.
 /// </summary>
 public static class ModifierRarity
 {
@@ -47,6 +56,31 @@ public static class ModifierRarity
         // Everything else - Drunk, SwapOnHit, TeleportOnReload, TeleportOnHit, OnePerReload, Butterfingers,
         // BoomerangBullets, IncreasedSpread, ChineseGrenades, PlantAnywhere, RandomHealth, RandomLoadout,
         // WeaponRoulette, HumanShield, and any ConVar .cfg modifier - is Mil-Spec.
+    };
+
+    public static readonly ModifierKind[] AllKinds = Enum.GetValues<ModifierKind>();
+
+    /// <summary>Everything that isn't Mixed. Judged on what the roller gets out of it at the default config values.</summary>
+    private static readonly Dictionary<string, ModifierKind> Kinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Wallhack"] = ModifierKind.Good, ["ButterflyEffect"] = ModifierKind.Good, ["Mimic"] = ModifierKind.Good,
+        ["ConditionalInvisibility"] = ModifierKind.Good, ["Juggernaut"] = ModifierKind.Good, ["Revive"] = ModifierKind.Good,
+        ["AtomicExplosions"] = ModifierKind.Good, ["Jetpack"] = ModifierKind.Good, ["KamikazeChickens"] = ModifierKind.Good,
+        ["SmokeImmunity"] = ModifierKind.Good, ["Vanish"] = ModifierKind.Good, ["Speedhack"] = ModifierKind.Good,
+        ["Flanker"] = ModifierKind.Good, ["Recall"] = ModifierKind.Good, ["NoRecoil"] = ModifierKind.Good,
+        ["InfiniteAmmo"] = ModifierKind.Good, ["Vampire"] = ModifierKind.Good, ["Saint"] = ModifierKind.Good,
+        ["MasterZeus"] = ModifierKind.Good, ["ClusterGrenades"] = ModifierKind.Good, ["SuicideBomber"] = ModifierKind.Good,
+        ["BunnyHop"] = ModifierKind.Good, ["SmallPlayers"] = ModifierKind.Good, ["MoreDamage"] = ModifierKind.Good,
+        ["Regeneration"] = ModifierKind.Good, ["HardHead"] = ModifierKind.Good, ["SteelBody"] = ModifierKind.Good,
+        ["PoisonousSmoke"] = ModifierKind.Good, ["DisarmingBullets"] = ModifierKind.Good, ["FlashingBullets"] = ModifierKind.Good,
+        ["Bounty"] = ModifierKind.Good, ["LongerFlashes"] = ModifierKind.Good,
+
+        ["Drunk"] = ModifierKind.Bad, ["OnePerReload"] = ModifierKind.Bad, ["Butterfingers"] = ModifierKind.Bad,
+        ["BoomerangBullets"] = ModifierKind.Bad, ["IncreasedSpread"] = ModifierKind.Bad, ["TeleportOnReload"] = ModifierKind.Bad,
+        ["TeleportOnHit"] = ModifierKind.Bad, ["SwapOnHit"] = ModifierKind.Bad, ["HumanShield"] = ModifierKind.Bad,
+
+        // Mixed: RandomHealth, RandomLoadout, WeaponRoulette, WalkingGrenadier, ChineseGrenades,
+        // HeavyBoots, SwapOnDeath, PlantAnywhere, and any ConVar .cfg modifier.
     };
 
     /// <summary>The tier map and the config it was built from, swapped as one reference so a reader never pairs one config with another's map.</summary>
@@ -88,10 +122,77 @@ public static class ModifierRarity
         return float.IsFinite(weight) && weight > 0f ? weight : 0f;
     }
 
+    /// <summary>What rolling this modifier means for the player. A ConVar .cfg modifier, or anything else not listed, is Mixed.</summary>
+    public static ModifierKind KindOf(string modifierName) =>
+        Kinds.TryGetValue(modifierName, out var kind) ? kind : ModifierKind.Mixed;
+
+    /// <summary>A kind's configured weight - anything that isn't a usable positive number counts as 0, so it never rolls.</summary>
+    public static float Weight(ModifierKind kind, RarityConfig config)
+    {
+        var weight = kind switch
+        {
+            ModifierKind.Good => config.Good,
+            ModifierKind.Bad => config.Bad,
+            _ => config.Mixed,
+        };
+
+        return float.IsFinite(weight) && weight > 0f ? weight : 0f;
+    }
+
     /// <summary>
-    /// One weighted pick from pool: a tier by weight among the tiers present in it, then uniformly
-    /// within that tier. Uniform over the whole pool when rarity is off or every present tier weighs 0.
+    /// Each modifier's chance (0-1, same order as names) of being the next pick from this pool: a kind
+    /// by weight, then a tier by weight, then uniformly - each step only among those with something to
+    /// offer. With every kind at 0 only the tiers count; uniform when rarity is off or nothing that is
+    /// present has any weight. PickWeighted and the admin panel both use this, so they can't disagree.
     /// </summary>
+    public static double[] Chances(IReadOnlyList<string> names, RarityConfig config)
+    {
+        var chances = new double[names.Count];
+        if (names.Count == 0)
+        {
+            return chances;
+        }
+
+        if (config.Enabled)
+        {
+            // A modifier in a tier weighing 0 can't roll, so it must not keep its kind in the draw either.
+            var rollable = Enumerable.Range(0, names.Count)
+                .Select(i => (Index: i, Kind: KindOf(names[i]), Tier: Resolve(names[i], config)))
+                .Where(m => Weight(m.Tier, config) > 0f)
+                .ToList();
+
+            var useKinds = AllKinds.Any(kind => Weight(kind, config) > 0f);
+            var kinds = rollable
+                .GroupBy(m => useKinds ? m.Kind : ModifierKind.Mixed)
+                .Select(g => (Weight: useKinds ? (double)Weight(g.Key, config) : 1.0, Tiers: g.GroupBy(m => m.Tier).ToList()))
+                .Where(k => k.Weight > 0.0)
+                .ToList();
+
+            var kindTotal = kinds.Sum(k => k.Weight);
+            foreach (var (kindWeight, tiers) in kinds)
+            {
+                var tierTotal = tiers.Sum(t => (double)Weight(t.Key, config));
+                foreach (var tier in tiers)
+                {
+                    var each = kindWeight / kindTotal * Weight(tier.Key, config) / tierTotal / tier.Count();
+                    foreach (var member in tier)
+                    {
+                        chances[member.Index] = each;
+                    }
+                }
+            }
+
+            if (kinds.Count > 0)
+            {
+                return chances;
+            }
+        }
+
+        Array.Fill(chances, 1.0 / names.Count);
+        return chances;
+    }
+
+    /// <summary>One pick from pool, weighted by Chances.</summary>
     public static GameModifierBase? PickWeighted(IReadOnlyList<GameModifierBase> pool, RarityConfig config, Random random)
     {
         if (pool.Count == 0)
@@ -99,52 +200,28 @@ public static class ModifierRarity
             return null;
         }
 
-        if (!config.Enabled)
+        var chances = Chances([.. pool.Select(m => m.Name)], config);
+        var roll = random.NextDouble();
+        GameModifierBase? chosen = null;
+        for (var i = 0; i < pool.Count; i++)
         {
-            return pool[random.Next(pool.Count)];
-        }
-
-        var byTier = new Dictionary<ModifierTier, List<GameModifierBase>>();
-        foreach (var modifier in pool)
-        {
-            var tier = Resolve(modifier, config);
-            if (!byTier.TryGetValue(tier, out var members))
-            {
-                members = [];
-                byTier[tier] = members;
-            }
-
-            members.Add(modifier);
-        }
-
-        var total = byTier.Keys.Sum(tier => Weight(tier, config));
-        if (total <= 0f)
-        {
-            return pool[random.Next(pool.Count)];
-        }
-
-        var roll = random.NextDouble() * total;
-        List<GameModifierBase>? chosen = null;
-        foreach (var tier in Tiers)
-        {
-            var weight = Weight(tier, config);
-            if (weight <= 0f || !byTier.TryGetValue(tier, out var members))
+            if (chances[i] <= 0.0)
             {
                 continue;
             }
 
-            // Assigned before the check, so float rounding at the very top of the range still lands
-            // on the last weighted tier instead of nothing.
-            chosen = members;
-            if (roll < weight)
+            // Assigned before the check, so float rounding at the very top of the range still lands on
+            // the last modifier that can roll instead of nothing.
+            chosen = pool[i];
+            if (roll < chances[i])
             {
                 break;
             }
 
-            roll -= weight;
+            roll -= chances[i];
         }
 
-        return chosen![random.Next(chosen.Count)];
+        return chosen;
     }
 
     public static string Label(ModifierTier tier) => tier switch

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 
 using SwiftlyS2.Shared.EntitySystem;
 using SwiftlyS2.Shared.Events;
+using SwiftlyS2.Shared.GameEventDefinitions;
 using SwiftlyS2.Shared.GameHooks;
 using SwiftlyS2.Shared.Misc;
 using SwiftlyS2.Shared.Natives;
@@ -19,7 +20,7 @@ namespace CSRoll.Modifiers;
 /// where the hostage hangs - deal BackDamageReduction less.
 ///
 /// No real hostage is involved, so no rescue, kill or round rules apply and it works for both teams
-/// on any map. The hostage is the game's hostage_carry model on a plain prop_dynamic, bone-merged
+/// on any map. Whoever is still alive with theirs when the round ends gets SurvivalBonus dollars. The hostage is the game's hostage_carry model on a plain prop_dynamic, bone-merged
 /// onto the player through Wallhack's relay chain: an invisible relay carrying the player's own model
 /// is merged onto the pawn, and the hostage onto the relay. The game's own hostage_carriable_prop set
 /// as the pawn's CarriedHostageProp was tried first and never showed up live - and a single prop
@@ -68,11 +69,12 @@ public sealed class GameModifierHumanShield : GameModifierVelocity
     /// <summary>False on hostage maps, decided when the modifier activates - see the class comment.</summary>
     private bool _nativeCarryAllowed;
     private float _nextMaintainAt;
+    private Guid _roundEndHookId;
 
     public GameModifierHumanShield()
     {
         Name = "HumanShield";
-        Description = "You carry a hostage - slower, but hits from behind deal less damage";
+        Description = "You carry a hostage - slower, but shielded from behind and paid if you survive the round";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
 
@@ -87,6 +89,7 @@ public sealed class GameModifierHumanShield : GameModifierVelocity
     {
         ["slow"] = $"{(1f - Cfg.RunSpeedMultiplier) * 100f:0}%",
         ["block"] = $"{Cfg.BackDamageReduction * 100f:0}%",
+        ["cash"] = $"${Cfg.SurvivalBonus}",
     };
 
     protected override float GetSpeedMultiplier() => Cfg.RunSpeedMultiplier;
@@ -108,6 +111,9 @@ public sealed class GameModifierHumanShield : GameModifierVelocity
         base.OnEnabled();
         Core.Event.OnTick += OnTick;
         Core.GameHooks.Entities.TakeDamage.Pre += OnTakeDamage;
+
+        // Pre: the runtime takes every modifier away on this same event, in a Post hook.
+        _roundEndHookId = Core.GameEvent.HookPre<EventRoundEnd>(OnRoundEnd);
         Core.GameHooks.Datamaps.CHostage.HostageThink.Pre += OnHostageThink;
         _nextMaintainAt = 0f;
 
@@ -131,6 +137,7 @@ public sealed class GameModifierHumanShield : GameModifierVelocity
     {
         Core.Event.OnTick -= OnTick;
         Core.GameHooks.Entities.TakeDamage.Pre -= OnTakeDamage;
+        Core.GameEvent.Unhook(_roundEndHookId);
         Core.GameHooks.Datamaps.CHostage.HostageThink.Pre -= OnHostageThink;
 
         foreach (var slot in _props.Keys.Concat(_realHostages.Keys).Distinct().ToList())
@@ -139,6 +146,20 @@ public sealed class GameModifierHumanShield : GameModifierVelocity
         }
 
         base.OnDisabled();
+    }
+
+    private HookResult OnRoundEnd(EventRoundEnd @event)
+    {
+        if (Cfg.SurvivalBonus > 0)
+        {
+            foreach (var player in GetAliveAssignedPlayers())
+            {
+                CSRollUtils.AddMoney(player, Cfg.SurvivalBonus);
+                CSRollUtils.PrintTitleToChatColored(Core, player, $"Your hostage made it - [green]+${Cfg.SurvivalBonus}[default].");
+            }
+        }
+
+        return HookResult.Continue;
     }
 
     private void OnPrecacheResource(IOnPrecacheResourceEvent @event)

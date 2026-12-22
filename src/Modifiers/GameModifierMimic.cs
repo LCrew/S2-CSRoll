@@ -4,6 +4,7 @@ using SwiftlyS2.Shared.Misc;
 using SwiftlyS2.Shared.Players;
 
 using CSRoll.Core;
+using CSRoll.Hud;
 
 namespace CSRoll.Modifiers;
 
@@ -38,6 +39,13 @@ public sealed class GameModifierMimic : GameModifierBase
 
     /// <summary>Drawn above the modifier it steals, so the block reads as "Mimic, currently: X" rather than two unrelated HUDs stacked in arbitrary order.</summary>
     private const int HudPriority = 10;
+
+    private const string Header = "<span color=\"gold\" class=\"fontWeight-Bold\">Mimic</span>";
+
+    /// <summary>Well inside the runtime's section and gauge lifetimes (0.5s and 0.75s).</summary>
+    private const float HudRefreshIntervalSeconds = 0.2f;
+
+    private float _lastHudTime;
 
     protected override void OnRegistered()
     {
@@ -101,25 +109,40 @@ public sealed class GameModifierMimic : GameModifierBase
     /// </summary>
     private void OnTick()
     {
+        // The name only changes on a steal, so this needn't run every tick - just often enough that neither
+        // the gauge nor the text block expires in between.
+        var now = Core.Engine.GlobalVars.CurrentTime;
+        if (now >= _lastHudTime && now - _lastHudTime < HudRefreshIntervalSeconds)
+        {
+            return;
+        }
+
+        _lastHudTime = now;
+
         foreach (var player in GetAssignedPlayers())
         {
-            var header = "<span color=\"gold\" class=\"fontWeight-Bold\">Mimic</span>";
-
-            // See GameModifierButterflyEffect.PublishIdleHud - the name is omitted when the stolen
-            // modifier draws its own block directly beneath, so it isn't printed twice in a row.
-            if (_stolen.TryGetValue(player.Slot, out var stolen) && HasHud(stolen, player.Slot))
+            var slot = player.Slot;
+            if (!player.IsAlive)
             {
-                SetHud(player.Slot, header, HudPriority);
+                ClearHud(slot);
                 continue;
             }
 
-            var activeName = stolen is not null
-                ? CSRollUtils.GetModifierDisplayName(Core, stolen)
-                : "&lt;none&gt;";
+            var stolen = _stolen.GetValueOrDefault(slot);
+            var activeName = stolen is not null ? CSRollUtils.GetModifierDisplayName(Core, stolen) : null;
+            SetGauge(slot, new HudGauge("Mimic", activeName ?? "Kill to steal", stolen is null ? 0f : 1f, Ready: stolen is not null));
 
-            SetHud(player.Slot,
-                header + "<br/>" +
-                $"<span color=\"orange\" class=\"fontWeight-Bold\">Active:</span> {activeName}",
+            if (!WantsCentreText(slot))
+            {
+                continue;
+            }
+
+            // The name is left out when the stolen modifier draws its own block right beneath, so it isn't
+            // printed twice in a row.
+            SetHud(slot,
+                stolen is not null && HasHud(stolen, slot)
+                    ? Header
+                    : $"{Header}<br/><span color=\"orange\" class=\"fontWeight-Bold\">Active:</span> {activeName ?? "&lt;none&gt;"}",
                 HudPriority);
         }
     }
@@ -149,6 +172,13 @@ public sealed class GameModifierMimic : GameModifierBase
         // Suicides and team-damage self-kills both surface as attacker == victim; a player shouldn't
         // be able to farm their own modifier off their own death.
         if (thief is not { IsValid: true } || thief.Slot == victim.Slot || !IsAssignedTo(thief.Slot))
+        {
+            return;
+        }
+
+        // Enemies only: shooting a teammate for their modifier isn't a steal.
+        if (thief.Controller is not { IsValid: true } thiefController || victim.Controller is not { IsValid: true } victimController ||
+            thiefController.Team == victimController.Team)
         {
             return;
         }

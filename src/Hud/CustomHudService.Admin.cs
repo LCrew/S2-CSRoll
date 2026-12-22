@@ -867,9 +867,8 @@ public sealed partial class CustomHudService
     }
 
     /// <summary>
-    /// Each tier's share of a pick, the way ModifierRarity.PickWeighted works it out over today's pool:
-    /// weight over the total of the tiers that have an enabled modifier. Per-roller exclusions shift it a
-    /// little per player; this is the server-wide picture.
+    /// Each tier's share of a pick over today's pool, from the same ModifierRarity.Chances the picker
+    /// uses. Per-roller exclusions shift it a little per player; this is the server-wide picture.
     /// </summary>
     private void DrawAdminRarity(int slot, PlayerState s, AdminSnapshot live, HashSet<string> dirty, List<GameModifierBase> all)
     {
@@ -883,12 +882,10 @@ public sealed partial class CustomHudService
             }
         }
 
-        var enabled = counts.Sum();
-        var weights = tiers.Select(t => counts[(int)t] > 0 && float.IsFinite(live.Weights[(int)t]) ? Math.Max(0f, live.Weights[(int)t]) : 0f).ToArray();
-        var total = weights.Sum();
-
-        // With every weight at 0 a pick is uniform, so a tier's share is its head count.
-        var shares = tiers.Select(t => total > 0f ? weights[(int)t] / total * 100f : enabled > 0 ? counts[(int)t] * 100f / enabled : 0f).ToArray();
+        var names = all.Where(m => !live.Disabled.Contains(m.Name) && live.Tiers.ContainsKey(m.Name)).Select(m => m.Name).ToList();
+        var chances = ModifierRarity.Chances(names, Rarity);
+        var byTier = names.Select((name, i) => (Tier: live.Tiers[name], Percent: (float)(chances[i] * 100.0))).ToLookup(m => m.Tier, m => m.Percent);
+        var shares = tiers.Select(t => byTier[t].Sum()).ToArray();
         var strip = LargestRemainder(shares);
 
         foreach (var tier in tiers)
@@ -902,7 +899,7 @@ public sealed partial class CustomHudService
             var info = !live.Rarity ? $"{count} enabled  ·  unused while rarity is off"
                 : count == 0 ? "0 enabled  ·  never rolls"
                 : shares[k] <= 0f ? $"{count} enabled  ·  weight 0, never rolls"
-                : $"{count} enabled  ·  {shares[k] / count:0.0}% each";
+                : $"{count} enabled  ·  {EachRange(byTier[tier])} each";
 
             SetText(slot, s, row + "_val", HudLayout.VarValue, AdminSnapshot.FormatWeight(weight));
             SetText(slot, s, row + "_info", HudLayout.VarValue, info);
@@ -919,6 +916,13 @@ public sealed partial class CustomHudService
         SetText(slot, s, HudLayout.AdminOverrideInfo, HudLayout.VarValue, moved == 0
             ? "Every modifier is in its built-in tier"
             : $"{Plural(moved, "modifier")} moved off {(moved == 1 ? "its" : "their")} built-in tier (Rarity.Overrides)");
+    }
+
+    /// <summary>One modifier's chance within a tier - a range, since good and bad ones in the same tier roll at different rates.</summary>
+    private static string EachRange(IEnumerable<float> percents)
+    {
+        var (low, high) = ($"{percents.Min():0.0}", $"{percents.Max():0.0}");
+        return low == high ? $"{low}%" : $"{low}-{high}%";
     }
 
     private void DrawAdminConfig(int slot, PlayerState s, List<AdminChange> changes, IAdminPanelHost host)

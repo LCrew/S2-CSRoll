@@ -158,11 +158,41 @@ public class CSRollConfig
     /// <summary>Tunables for the KamikazeChickens modifier (Inspect-Weapon-triggered wave of beeping chickens that run at the nearest enemy and explode as HE grenades, on a cooldown).</summary>
     public KamikazeChickensConfig KamikazeChickens { get; set; } = new();
 
+    /// <summary>Tunables for the Drunk modifier (mirrored A/D, but faster).</summary>
+    public DrunkConfig Drunk { get; set; } = new();
+
+    /// <summary>Tunables for the OnePerReload modifier (one bullet at a time, but a strong one).</summary>
+    public OnePerReloadConfig OnePerReload { get; set; } = new();
+
+    /// <summary>Tunables for the Butterfingers modifier (a miss drops the weapon, a kill pays off).</summary>
+    public ButterfingersConfig Butterfingers { get; set; } = new();
+
+    /// <summary>Tunables for the TeleportOnReload modifier.</summary>
+    public TeleportOnReloadConfig TeleportOnReload { get; set; } = new();
+
+    /// <summary>Tunables for the TeleportOnHit modifier.</summary>
+    public TeleportOnHitConfig TeleportOnHit { get; set; } = new();
+
+    /// <summary>Tunables for the SwapOnHit modifier.</summary>
+    public SwapOnHitConfig SwapOnHit { get; set; } = new();
+
     /// <summary>Tunables for the HumanShield modifier (carrying a hostage: slower, but hits from behind deal less damage).</summary>
     public HumanShieldConfig HumanShield { get; set; } = new();
 
     /// <summary>Rarity tiers (CS case style): how often each tier rolls, and which modifier sits in which tier.</summary>
     public RarityConfig Rarity { get; set; } = new();
+
+    /// <summary>Bad-luck protection: a guaranteed good modifier after a bad streak, and a guaranteed Gold after a long dry spell.</summary>
+    public LuckProtectionConfig LuckProtection { get; set; } = new();
+
+    /// <summary>The server-wide message and sound when someone lands a Gold modifier.</summary>
+    public GoldEventConfig GoldEvent { get; set; } = new();
+
+    /// <summary>The players' own !reroll.</summary>
+    public RerollConfig Reroll { get; set; } = new();
+
+    /// <summary>Tells a killed player in chat which modifiers their killer had ("Killed by X (Juggernaut)").</summary>
+    public bool ShowKillerModifiers { get; set; } = true;
 
     /// <summary>
     /// Modifiers excluded from a player's random roll unless THEIR OWN team has at least 2 players.
@@ -191,7 +221,7 @@ public class CSRollConfig
     /// <summary>Tunables for the ChineseGrenades ("Chinese Grenades") modifier (randomized fuse timer range applied to HE/flashbang/smoke).</summary>
     public ChineseGrenadesConfig ChineseGrenades { get; set; } = new();
 
-    /// <summary>Tunables for the Wallhack modifier - notably whether its crash-prone glow-prop chain is built at all.</summary>
+    /// <summary>Tunables for the Wallhack modifier (outlines and radar).</summary>
     public XrayConfig Xray { get; set; } = new();
 
     /// <summary>Tunables for the BoomerangBullets ("Boomerang Bullets") modifier (bonus max health so a heavy weapon's self-damage on a miss doesn't one-shot the player).</summary>
@@ -355,6 +385,45 @@ public class BoomerangBulletsConfig
     /// one-shot the player at the base 100 HP, reported as dying far too quickly to actually play.
     /// </summary>
     public int BonusHealth { get; set; } = 250;
+
+    /// <summary>Share of the damage dealt to enemies that comes back as health (0.5 = half). 0 turns it off.</summary>
+    public float HitHealShare { get; set; } = 0.5f;
+}
+
+public class DrunkConfig
+{
+    /// <summary>Movement speed multiplier (VelocityModifier mechanism, like Speedhack). 1 = normal speed.</summary>
+    public float SpeedMultiplier { get; set; } = 1.15f;
+}
+
+public class OnePerReloadConfig
+{
+    /// <summary>Damage multiplier for the player's bullets. 1 = normal damage.</summary>
+    public float DamageMultiplier { get; set; } = 3f;
+}
+
+public class ButterfingersConfig
+{
+    /// <summary>Health given for a kill, up to max health. A kill also refills the magazine.</summary>
+    public int KillHealth { get; set; } = 25;
+}
+
+public class TeleportOnReloadConfig
+{
+    /// <summary>Health given on every teleport, up to max health. 0 turns it off.</summary>
+    public int HealAmount { get; set; } = 25;
+}
+
+public class TeleportOnHitConfig
+{
+    /// <summary>Seconds the player takes no damage after being teleported.</summary>
+    public float ProtectionSeconds { get; set; } = 2f;
+}
+
+public class SwapOnHitConfig
+{
+    /// <summary>Seconds an enemy is flashed for after the swap. 0 turns it off.</summary>
+    public float FlashSeconds { get; set; } = 0.75f;
 }
 
 public class SmallPlayersConfig
@@ -470,6 +539,9 @@ public class IncreasedSpreadConfig
     /// simply ignored and this default applies.
     /// </summary>
     public float Inaccuracy { get; set; } = 0.15f;
+
+    /// <summary>Damage multiplier for the player's bullets, to make up for the misses. 1 = normal damage.</summary>
+    public float DamageMultiplier { get; set; } = 1.25f;
 }
 
 public class PoisonousSmokeConfig
@@ -779,6 +851,9 @@ public class HumanShieldConfig
     /// <summary>Share of the damage the hostage takes off hits from behind (0.3 = 30% less).</summary>
     public float BackDamageReduction { get; set; } = 0.3f;
 
+    /// <summary>Money for being alive with the hostage when the round ends. 0 turns it off.</summary>
+    public int SurvivalBonus { get; set; } = 1000;
+
     /// <summary>
     /// Whether the carrier sees the hostage model from their own camera. It's the same over-the-shoulder
     /// model everyone else sees, seen from inside - off by default, since NativeCarry is meant to give
@@ -800,9 +875,18 @@ public class RarityConfig
     public bool Enabled { get; set; } = true;
 
     /// <summary>
-    /// Each tier's share of every pick, like a case's odds: a tier is chosen by these weights (among
-    /// tiers that have something eligible), then a modifier inside it uniformly. They don't have to
-    /// add up to 100. Gold at 4 comes up for a player about once every 24 rounds.
+    /// The first draw of every pick: how often it is a modifier that helps the player, one that could go
+    /// either way, or one that hurts them. They don't have to add up to 100. All three at 0 skips this
+    /// draw, leaving the tier weights below to decide alone.
+    /// </summary>
+    public float Good { get; set; } = 75f;
+    public float Mixed { get; set; } = 17f;
+    public float Bad { get; set; } = 8f;
+
+    /// <summary>
+    /// The second draw, like a case's odds: a tier is chosen by these weights (among the tiers that kind
+    /// has something eligible in), then a modifier inside it uniformly. They don't have to add up to
+    /// 100. With the defaults, Gold comes up for a player about once every 22 rounds.
     /// </summary>
     public float MilSpec { get; set; } = 34f;
     public float Restricted { get; set; } = 30f;
@@ -815,6 +899,41 @@ public class RarityConfig
     /// or "Gold", e.g. { "Drunk": "Gold" }. Anything not listed keeps its built-in tier.
     /// </summary>
     public Dictionary<string, string> Overrides { get; set; } = new();
+}
+
+/// <summary>
+/// Counted per player, only while Rarity is on. In RollMode "Team" a team gets the guarantee as soon as one
+/// of its players is due; "Game" keeps one count for the shared roll.
+/// </summary>
+public class LuckProtectionConfig
+{
+    /// <summary>After this many rolls in a row without a good modifier, the next one is good. 0 turns it off.</summary>
+    public int GoodAfterRolls { get; set; } = 2;
+
+    /// <summary>After this many rolls in a row without a Gold, the next one is Gold. 0 turns it off.</summary>
+    public int GoldAfterRolls { get; set; } = 30;
+}
+
+public class GoldEventConfig
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>A sound event built into the game - the default is its own top-rarity item reveal. Empty: no sound.</summary>
+    public string SoundEventName { get; set; } = "EndMatch.ItemRevealRarityAncient";
+
+    public float SoundVolume { get; set; } = 1f;
+}
+
+public class RerollConfig
+{
+    /// <summary>How many times a player can type !reroll in one match. 0 turns it off. Works in RollMode "Player".</summary>
+    public int PerMatch { get; set; } = 1;
+
+    /// <summary>
+    /// How long after a roll lands it can still be rerolled, in seconds. Keeps !reroll a decision for the
+    /// start of the round rather than an emergency heal in the middle of a fight. 0: any time.
+    /// </summary>
+    public float WindowSeconds { get; set; } = 20f;
 }
 
 public class SpinRevealConfig
@@ -1017,77 +1136,12 @@ public class ChineseGrenadesConfig
 public class XrayConfig
 {
     /// <summary>
-    /// Whether Wallhack builds its glowing relay/glow prop_dynamic chain around each target.
-    ///
-    /// Default OFF, and deliberately so: this chain was confirmed live to hard-crash the game
-    /// server, at three progressively later points as each one was fixed (entity despawn by
-    /// recycled index, then entity creation from inside NextWorldUpdate, then the property writes
-    /// on the freshly built props). Every call in it crosses into the engine and a fault there
-    /// takes the process down with no managed exception and no dump.
-    ///
-    /// With this off, Wallhack still does its OTHER job - it grants x-ray vision into
-    /// CSRollUtils' shared registry, which GameModifierInvisibleBase reads to exempt those viewers
-    /// from its transmit block, so a Wallhack holder still sees players that
-    /// ConditionalInvisibility/Vanish have hidden. It just does not draw the glow outline.
-    ///
-    /// KNOWN BROKEN, and not merely unproven: nine live crashes across eight distinct engine calls,
-    /// surviving a full from-scratch rewrite. The last fault is EXCEPTION_ACCESS_VIOLATION_READ at
-    /// 0xFFFFFFFFFFFFFFFF from the tick path, i.e. GetEntityByIndex handing back a wrapper that
-    /// passes IsValid over memory the engine has already freed. The engine deletes these props by
-    /// itself and IsValid cannot see it, so no managed-side guard fixes this. Use GlowRealPawn for
-    /// outlines; this stays only for anyone who wants to keep digging.
+    /// The outlines through walls: a glowing copy of each player's model that only Wallhack holders are
+    /// sent. If a CS2 update ever makes the server crash when Wallhack is rolled, turn this off first -
+    /// it's the only part that creates entities. Wallhack then still shows everyone on the radar.
     /// </summary>
     public bool GlowProps { get; set; } = true;
 
-    /// <summary>
-    /// The actual wallhack, and the default: every enemy is continuously marked as "spotted" for
-    /// the x-ray holder alone, so they track everyone on the radar through walls for the whole round.
-    ///
-    /// This is CCSPlayerPawn.EntitySpottedState.SpottedByMask - a per-viewer bitmask the engine
-    /// already maintains, one bit per player slot. Writing a bit there is an ordinary networked
-    /// schema write on a pawn that already exists, which is the same class of operation every other
-    /// modifier in this plugin performs safely. It creates no entities, dispatches no entity I/O and
-    /// despawns nothing - none of the three things that were crashing the server via GlowProps.
-    ///
-    /// The trade against the glow chain is what it draws: radar contacts rather than glowing
-    /// outlines through walls. That is the standard server-side way to do this in CS2, and unlike
-    /// the prop chain it does not risk the process.
-    /// </summary>
+    /// <summary>Keeps everyone spotted on the holder's radar - theirs alone, not their team's.</summary>
     public bool RadarSpotting { get; set; } = true;
-
-    /// <summary>
-    /// Whether the glow-chain props get bit 2 of CEntityIdentity.m_flags cleared just after spawn.
-    ///
-    /// Default OFF. This line was copied verbatim from the original CS2-GameModifiers CSS plugin
-    /// with, by that code's own admission, no idea what the bit means on this engine version.
-    /// m_flags is the engine's per-entity lifecycle bookkeeping - the region where "marked for
-    /// deletion" and similar bits live - and the minidump from the live crash shows one of these
-    /// props being destroyed between being built and being used
-    /// (EXCEPTION_ACCESS_VIOLATION_EXEC at an address whose bytes spell "ibute", i.e. a virtual call
-    /// through a vtable pointer that string data has since overwritten).
-    ///
-    /// Clearing an unidentified lifecycle bit and then finding the entity freed early is not a
-    /// coincidence worth defending, so it is opt-in now. Only turn this on to test whether it was
-    /// load-bearing for the glow rendering.
-    /// </summary>
-    public bool ClearIdentityFlagBit2 { get; set; } = false;
-
-    /// <summary>
-    /// Through-wall outlines drawn on the REAL player pawns instead of on duplicate props.
-    ///
-    /// This writes CGlowProperty on pawns that already exist - the same class of operation as
-    /// RadarSpotting above, and as every other modifier in this plugin. It creates no entities,
-    /// dispatches no entity I/O, despawns nothing and defers nothing, so it has none of the crash
-    /// surface that GlowProps spent eight releases failing to survive.
-    ///
-    /// The trade is who can see it. CS2 has no per-viewer glow: glow lives on the entity, and the
-    /// finest filter the engine offers is CGlowProperty.GlowTeam, which restricts it to one team.
-    /// So the x-ray holder's TEAMMATES see the outlines too. In a 2v2 that is one extra player. If
-    /// holders somehow span both teams the glow would have to go to everyone, so this skips instead
-    /// and logs - it will not silently hand the whole server a wallhack.
-    ///
-    /// If GlowTeam turns out not to be honoured on a given build, the visible symptom is enemies
-    /// glowing for everyone rather than a crash. Turn this off if you see that.
-    /// </summary>
-    public bool GlowRealPawn { get; set; } = false;
 }

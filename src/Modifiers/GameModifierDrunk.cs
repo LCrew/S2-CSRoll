@@ -22,8 +22,10 @@ namespace CSRoll.Modifiers;
 /// The player's own client still predicts its movement from the keys actually pressed - nothing a
 /// server can send flips a client's bindings - so a strafe shows a small correction as the server's
 /// mirrored result arrives. That is inherent to mirroring server-side, not something left unfixed.
+///
+/// The upside: Drunk.SpeedMultiplier, the same speed mechanism as Speedhack.
 /// </summary>
-public sealed class GameModifierDrunk : GameModifierBase
+public sealed class GameModifierDrunk : GameModifierVelocity
 {
     private const ulong MoveLeft = (ulong)InputBitMask_t.IN_MOVELEFT;
     private const ulong MoveRight = (ulong)InputBitMask_t.IN_MOVERIGHT;
@@ -31,19 +33,28 @@ public sealed class GameModifierDrunk : GameModifierBase
     public GameModifierDrunk()
     {
         Name = "Drunk";
-        Description = "Left and right movement (A/D) is mirrored";
+        Description = "Left and right movement (A/D) is mirrored, but you move faster";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
+
+        // They write the same VelocityModifier every tick.
+        IncompatibleModifiers = ["Speedhack", "HeavyBoots", "HumanShield"];
     }
+
+    public override IReadOnlyDictionary<string, string>? DynamicTextTokens => new Dictionary<string, string> { ["fast"] = $"{(Runtime.Config.Drunk.SpeedMultiplier - 1f) * 100f:0}%" };
+
+    protected override float GetSpeedMultiplier() => Runtime.Config.Drunk.SpeedMultiplier;
 
     protected override void OnEnabled()
     {
+        base.OnEnabled();
         Core.GameHooks.Movement.RunCommand.Pre += OnRunCommand;
     }
 
     protected override void OnDisabled()
     {
         Core.GameHooks.Movement.RunCommand.Pre -= OnRunCommand;
+        base.OnDisabled();
     }
 
     private void OnRunCommand(ref RunCommandMovementPreContext ctx)

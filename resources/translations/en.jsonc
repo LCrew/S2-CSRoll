@@ -39,8 +39,8 @@
   "Vanish.Short": "Inspect to vanish {duration}",
 
   "Drunk.DisplayName": "Drunk",
-  "Drunk.Description": "A/D movement is mirrored",
-  "Drunk.Short": "A and D are swapped",
+  "Drunk.Description": "A/D movement is mirrored, but you're [green]{fast} faster[default]",
+  "Drunk.Short": "A/D swapped, {fast} faster",
 
   "Juggernaut.DisplayName": "Juggernaut",
   "Juggernaut.Description": "Max health set to 300",
@@ -75,12 +75,12 @@
   // These two were called out live as hard to tell apart at a glance - renamed here as a starting
   // point; change these two lines to whatever reads clearest to you.
   "Butterfingers.DisplayName": "Butterfingers",
-  "Butterfingers.Description": "Miss a shot, drop your weapon",
-  "Butterfingers.Short": "Miss and drop your gun",
+  "Butterfingers.Description": "Miss a shot, drop your weapon - kills refill your magazine and [green]heal {hp}[default]",
+  "Butterfingers.Short": "Miss drops gun, kill heals",
 
   "BoomerangBullets.DisplayName": "Boomerang Bullets",
-  "BoomerangBullets.Description": "Missed shots damage you - bonus health",
-  "BoomerangBullets.Short": "Misses hurt you, +HP",
+  "BoomerangBullets.Description": "Missed shots damage you - bonus health, and hits [green]heal {heal}[default] of their damage",
+  "BoomerangBullets.Short": "Misses hurt you, hits heal",
 
   "SteelBody.DisplayName": "Steel Body",
   "SteelBody.Description": "Only headshots and utility hurt you",
@@ -116,8 +116,8 @@
   "SwapOnDeath.Short": "Kill to swap places",
 
   "SwapOnHit.DisplayName": "Swap On Hit",
-  "SwapOnHit.Description": "Swap places on hit",
-  "SwapOnHit.Short": "Hit to swap places",
+  "SwapOnHit.Description": "Swap places on hit - the enemy is [green]briefly flashed[default]",
+  "SwapOnHit.Short": "Hits swap places and flash",
 
   "MasterZeus.DisplayName": "Master Zeus",
   "MasterZeus.Description": "Zeus recharges fast and hits at long range",
@@ -140,16 +140,16 @@
   "Speedhack.Short": "Move much faster",
 
   "TeleportOnReload.DisplayName": "Teleport On Reload",
-  "TeleportOnReload.Description": "Reloading teleports you to spawn",
-  "TeleportOnReload.Short": "Reload sends you to spawn",
+  "TeleportOnReload.Description": "Reloading teleports you to spawn and [green]heals {hp}[default]",
+  "TeleportOnReload.Short": "Reload: to spawn, +{hp} HP",
 
   "TeleportOnHit.DisplayName": "Teleport On Hit",
-  "TeleportOnHit.Description": "Getting hit teleports you to spawn",
-  "TeleportOnHit.Short": "Hits send you to spawn",
+  "TeleportOnHit.Description": "Getting hit teleports you to a random spot - [green]no damage for {safe}[default]",
+  "TeleportOnHit.Short": "Hits send you anywhere",
 
   "OnePerReload.DisplayName": "One Per Reload",
-  "OnePerReload.Description": "1 bullet per reload",
-  "OnePerReload.Short": "1 bullet per magazine",
+  "OnePerReload.Description": "1 bullet per reload, but it deals [green]{mult} damage[default]",
+  "OnePerReload.Short": "1 bullet, {mult} damage",
 
   "NoRecoil.DisplayName": "No Recoil",
   "NoRecoil.Description": "No recoil, no spread",
@@ -175,9 +175,9 @@
   "HeavyBoots.Description": "Much slower - armor, helmet and bonus health",
   "HeavyBoots.Short": "Slow, armored, extra HP",
 
-  // "{slow}" and "{block}" come from HumanShield.RunSpeedMultiplier / BackDamageReduction in config.jsonc.
+  // "{slow}", "{block}" and "{cash}" come from HumanShield.RunSpeedMultiplier / BackDamageReduction / SurvivalBonus in config.jsonc.
   "HumanShield.DisplayName": "Human Shield",
-  "HumanShield.Description": "You carry a hostage: [red]{slow} slower[default], but hits from behind deal [green]{block} less[default]",
+  "HumanShield.Description": "You carry a hostage: [red]{slow} slower[default], but hits from behind deal [green]{block} less[default] - survive the round for [green]{cash}[default]",
   "HumanShield.Short": "Carrying a hostage - {slow} slower",
 
   "Jetpack.DisplayName": "Jetpack",
@@ -197,8 +197,8 @@
   "AtomicExplosions.Short": "Huge HE damage",
 
   "IncreasedSpread.DisplayName": "Increased Spread",
-  "IncreasedSpread.Description": "Your aim just got worse...",
-  "IncreasedSpread.Short": "Bullets stray wide",
+  "IncreasedSpread.Description": "Your aim just got worse... but hits deal [green]{dmg} more[default]",
+  "IncreasedSpread.Short": "Wide bullets, +{dmg} damage",
 
   // Bug fix: HeadShotOnly removed - it's redundant with HardHead. Respawn/SlowMo/Speed removed per
   // explicit request. Surf removed per explicit request (it was the last remaining

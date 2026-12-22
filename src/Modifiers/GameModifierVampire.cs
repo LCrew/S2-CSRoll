@@ -1,5 +1,6 @@
 using SwiftlyS2.Shared.GameEventDefinitions;
 using SwiftlyS2.Shared.Misc;
+using SwiftlyS2.Shared.Players;
 
 using CSRoll.Core;
 
@@ -27,18 +28,25 @@ public sealed class GameModifierVampire : GameModifierBase
     {
         Core.GameEvent.Unhook(_hurtHookId);
 
-        // Bug fix vs. the CSS original: heal back to each player's CURRENT max health
-        // (whatever another active modifier, e.g. Juggernaut, has set it to) instead of
-        // a hardcoded 100, which would have silently undone any co-active health modifier.
-        foreach (var player in Core.PlayerManager.GetAlive())
-        {
-            if (!IsAssignedTo(player.Slot) || player.PlayerPawn is not { IsValid: true } pawn)
-            {
-                continue;
-            }
+        TrimStolenHealth(GetAliveAssignedPlayers());
+    }
 
-            pawn.Health = pawn.MaxHealth;
-            pawn.HealthUpdated();
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots) => TrimStolenHealth(PlayersIn(slots));
+
+    /// <summary>
+    /// Stolen health above the player's CURRENT max (whatever Juggernaut or another modifier set it to)
+    /// goes with the modifier. Only trimmed: setting health to the max, as this used to, was a free full
+    /// heal every time Mimic or Butterfly Effect took Vampire off someone mid-round.
+    /// </summary>
+    private static void TrimStolenHealth(IEnumerable<IPlayer> players)
+    {
+        foreach (var player in players)
+        {
+            if (player.PlayerPawn is { IsValid: true } pawn && pawn.Health > pawn.MaxHealth)
+            {
+                pawn.Health = pawn.MaxHealth;
+                pawn.HealthUpdated();
+            }
         }
     }
 

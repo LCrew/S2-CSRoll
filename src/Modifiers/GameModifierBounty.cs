@@ -18,8 +18,6 @@ namespace CSRoll.Modifiers;
 /// </summary>
 public sealed class GameModifierBounty : GameModifierBase
 {
-    private const int MaxAccount = 16000;
-
     private Guid _hurtHookId;
 
     public GameModifierBounty()
@@ -52,18 +50,12 @@ public sealed class GameModifierBounty : GameModifierBase
             return HookResult.Continue;
         }
 
-        if (attackerController.InGameMoneyServices is not { IsValid: true } moneyServices)
-        {
-            return HookResult.Continue;
-        }
-
         var min = Runtime.Config.Bounty.MinMultiplier;
         var max = Runtime.Config.Bounty.MaxMultiplier;
         var multiplier = min + (Random.Shared.NextSingle() * (max - min));
         var bonus = (int)(@event.ActualDmgHealth * multiplier);
 
-        moneyServices.Account = Math.Min(MaxAccount, moneyServices.Account + bonus);
-        moneyServices.AccountUpdated();
+        CSRollUtils.AddMoney(attacker, bonus);
 
         return HookResult.Continue;
     }

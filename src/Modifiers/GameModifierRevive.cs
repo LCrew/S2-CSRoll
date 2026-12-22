@@ -79,6 +79,15 @@ public sealed class GameModifierRevive : GameModifierBase
         _rolledBasePercent = null;
     }
 
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            _currentChancePercent.Remove(slot);
+            _reviveCount.Remove(slot);
+        }
+    }
+
     private void OnTakeDamage(ref TakeDamageEntityPreContext ctx)
     {
         var victim = Core.PlayerManager.GetPlayerFromPawn(ctx.Params.Entity.As<CBasePlayerPawn>());

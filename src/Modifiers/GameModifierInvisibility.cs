@@ -82,6 +82,14 @@ public abstract class GameModifierInvisibleBase : GameModifierBase
         CachedHiddenSlots.Clear();
     }
 
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots))
+        {
+            UnhidePlayer(player);
+        }
+    }
+
     protected virtual void HidePlayers()
     {
         foreach (var player in Core.PlayerManager.GetAllValidPlayers())

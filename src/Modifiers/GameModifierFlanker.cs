@@ -234,9 +234,8 @@ public sealed class GameModifierFlanker : GameModifierBase
             ? new HudGauge("Flanker", $"{remaining:0.0}s", 1f - Math.Clamp(remaining / cooldown, 0f, 1f))
             : new HudGauge("Flanker", "Ready · Inspect", 1f, Ready: true));
 
-        // The center-HTML block stays off the surface while the roll's own reveal owns it (see
-        // ModifierRuntime.IsModifierHudSuppressed); the gauge above has no such conflict.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(player.Slot))
         {
             return;
         }

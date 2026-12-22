@@ -44,12 +44,17 @@ public sealed class GameModifierPoisonousSmoke : GameModifierBase
         _expiredHookId = Core.GameEvent.HookPost<EventSmokegrenadeExpired>(OnSmokegrenadeExpired);
         _spawnHookId = Core.GameEvent.HookPost<EventPlayerSpawn>(OnPlayerSpawn);
 
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAliveAssignedPlayers())
         {
-            if (IsAssignedTo(player.Slot))
-            {
-                GiveSmoke(player);
-            }
+            GiveSmoke(player);
+        }
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            GiveSmoke(player);
         }
     }
 

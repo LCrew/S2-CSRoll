@@ -98,10 +98,44 @@ public sealed class GameModifierRecall : GameModifierBase
         }
     }
 
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        RestoreCollisionMidRewind(slots);
+
+        foreach (var slot in slots)
+        {
+            _history.Remove(slot);
+            _rewinds.Remove(slot);
+            _nextSampleTime.Remove(slot);
+            _nextAvailableTime.Remove(slot);
+            _lastHtmlUpdateTime.Remove(slot);
+        }
+    }
+
+    /// <summary>A rewind holds its player non-solid until it lands. Losing the modifier halfway means it never does, so make them solid again here.</summary>
+    private void RestoreCollisionMidRewind(IEnumerable<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => _rewinds.ContainsKey(p.Slot)))
+        {
+            RestoreCollision(player);
+        }
+    }
+
+    private static void RestoreCollision(IPlayer player)
+    {
+        if (player.PlayerPawn is { IsValid: true } pawn && pawn.Collision.IsValid)
+        {
+            pawn.Collision.CollisionGroup = (byte)CollisionGroup.Player;
+            pawn.Collision.CollisionGroupUpdated();
+        }
+    }
+
     protected override void OnDisabled()
     {
         Core.Event.OnTick -= OnTick;
         Core.GameEvent.Unhook(_spawnHookId);
+
+        RestoreCollisionMidRewind(_rewinds.Keys);
 
         _history.Clear();
         _rewinds.Clear();
@@ -280,14 +314,10 @@ public sealed class GameModifierRecall : GameModifierBase
         // Yaw only, pitch and roll zeroed - see AdvanceRewind's note.
         player.Teleport(landing.Position, new QAngle(0f, landing.Angles.Yaw, 0f), new Vector(0f, 0f, 0f));
 
+        RestoreCollision(player);
+
         if (player.PlayerPawn is { IsValid: true } pawn)
         {
-            if (pawn.Collision.IsValid)
-            {
-                pawn.Collision.CollisionGroup = (byte)CollisionGroup.Player;
-                pawn.Collision.CollisionGroupUpdated();
-            }
-
             pawn.Health = Math.Clamp(landing.Health, 1, pawn.MaxHealth);
             pawn.HealthUpdated();
         }
@@ -321,9 +351,8 @@ public sealed class GameModifierRecall : GameModifierBase
                 ? new HudGauge("Recall", $"{readyAt - now:0.0}s", ratio)
                 : new HudGauge("Recall", "Ready · Inspect", 1f, Ready: true));
 
-        // The center-HTML block stays off the surface while the roll's own reveal owns it (see
-        // ModifierRuntime.IsModifierHudSuppressed); the gauge above has no such conflict.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(slot))
         {
             return;
         }

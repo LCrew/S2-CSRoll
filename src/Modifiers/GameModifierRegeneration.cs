@@ -71,9 +71,9 @@ public sealed class GameModifierRegeneration : GameModifierBase
     {
         var now = Core.Engine.GlobalVars.CurrentTime;
 
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAliveAssignedPlayers())
         {
-            if (!IsAssignedTo(player.Slot) || player.PlayerPawn is not { IsValid: true } pawn)
+            if (player.PlayerPawn is not { IsValid: true } pawn)
             {
                 continue;
             }
@@ -137,9 +137,8 @@ public sealed class GameModifierRegeneration : GameModifierBase
             stationary > 0f ? displayedRate / stationary : 1f,
             Ready: displayedRate >= stationary));
 
-        // The center-HTML block stays off the surface while the roll's own reveal owns it (see
-        // ModifierRuntime.IsModifierHudSuppressed); the gauge above has no such conflict.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(slot))
         {
             return;
         }

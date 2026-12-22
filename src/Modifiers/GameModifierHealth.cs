@@ -12,9 +12,6 @@ namespace CSRoll.Modifiers;
 /// <summary>Sets every player's max health to a fixed or per-spawn-random value.</summary>
 public abstract class GameModifierHealth : GameModifierBase
 {
-    // Keyed by Slot (not SteamID): bots share SteamID 0, so slot is the only safe key
-    // for a cache that must cover bots too (matches the original's all-players scope).
-    private readonly ConcurrentDictionary<int, int> _cachedOriginalMaxHealth = new();
     private Guid _spawnHookId;
 
     /// <summary>The health each player was last given, for descriptions that show it.</summary>
@@ -46,9 +43,24 @@ public abstract class GameModifierHealth : GameModifierBase
     {
         Core.GameEvent.Unhook(_spawnHookId);
 
-        foreach (var player in GetAssignedPlayers())
+        Runtime.MaxHealth.RemoveAll(this);
+        AppliedHealth.Clear();
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
         {
-            ResetHealth(player);
+            ApplyHealth(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            Runtime.MaxHealth.Remove(this, slot);
+            AppliedHealth.TryRemove(slot, out _);
         }
     }
 
@@ -64,41 +76,13 @@ public abstract class GameModifierHealth : GameModifierBase
 
     private void ApplyHealth(IPlayer player)
     {
-        if (player.PlayerPawn is not { IsValid: true } pawn)
-        {
-            return;
-        }
-
-        _cachedOriginalMaxHealth[player.Slot] = pawn.MaxHealth;
-
         var health = GetHealthValue();
         AppliedHealth[player.Slot] = health;
-        pawn.MaxHealth = health;
-        pawn.MaxHealthUpdated();
-        pawn.Health = health;
-        pawn.HealthUpdated();
-    }
-
-    private void ResetHealth(IPlayer player)
-    {
-        AppliedHealth.TryRemove(player.Slot, out _);
-
-        if (player.PlayerPawn is not { IsValid: true } pawn)
-        {
-            return;
-        }
-
-        var originalMaxHealth = _cachedOriginalMaxHealth.TryGetValue(player.Slot, out var cached) ? cached : 100;
-        pawn.MaxHealth = originalMaxHealth;
-        pawn.MaxHealthUpdated();
-        pawn.Health = Math.Min(pawn.Health, originalMaxHealth);
-        pawn.HealthUpdated();
+        Runtime.MaxHealth.Apply(this, player, health);
     }
 
     private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
     {
-        // Bug fix vs. the CSS original: unconditional TryRemove, no inverted ContainsKey guard.
-        _cachedOriginalMaxHealth.TryRemove(@event.PlayerId, out _);
         AppliedHealth.TryRemove(@event.PlayerId, out _);
     }
 }

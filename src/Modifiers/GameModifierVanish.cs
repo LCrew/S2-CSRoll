@@ -124,6 +124,24 @@ public sealed class GameModifierVanish : GameModifierInvisibleBase
         }
     }
 
+    /// <summary>Taken off someone mid-vanish while another player still has it: put them back, visible and with their weapons.</summary>
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            if (IsVanished(slot))
+            {
+                EndVanish(slot);
+            }
+
+            _cachedItems.Remove(slot);
+            _nextAvailableTime.Remove(slot);
+            _lastHtmlUpdateTime.Remove(slot);
+        }
+
+        base.OnSlotsRemoved(slots);
+    }
+
     protected override void OnDisabled()
     {
         Core.GameEvent.Unhook(_spawnHookId);
@@ -289,9 +307,8 @@ public sealed class GameModifierVanish : GameModifierInvisibleBase
                 : new HudGauge("Vanish", "Ready · Inspect", 1f, Ready: true);
         SetGauge(slot, gauge);
 
-        // The center-HTML block stays off the surface while the roll's own reveal owns it (see
-        // ModifierRuntime.IsModifierHudSuppressed); the gauge above has no such conflict.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(slot))
         {
             return;
         }

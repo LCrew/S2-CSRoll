@@ -54,7 +54,7 @@ public sealed class GameModifierSwapPlacesOnKill : GameModifierBase
     }
 }
 
-/// <summary>Attacker and victim swap positions on every hit.</summary>
+/// <summary>Attacker and victim swap positions on every hit. The upside: an enemy is briefly flashed as they land.</summary>
 public sealed class GameModifierSwapPlacesOnHit : GameModifierBase
 {
     private Guid _hurtHookId;
@@ -62,7 +62,7 @@ public sealed class GameModifierSwapPlacesOnHit : GameModifierBase
     public GameModifierSwapPlacesOnHit()
     {
         Name = "SwapOnHit";
-        Description = "Players will swap places on hit";
+        Description = "Players will swap places on hit, and the enemy is briefly flashed";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
         IncompatibleModifiers = [
@@ -87,6 +87,11 @@ public sealed class GameModifierSwapPlacesOnHit : GameModifierBase
         if (@event.AttackerPlayer is { IsValid: true } attacker && IsAssignedTo(attacker.Slot) && @event.UserIdPlayer is { IsValid: true } victim)
         {
             CSRollUtils.SwapPlayerLocations(Core, attacker, victim);
+
+            if (victim.IsAlive && CSRollUtils.AreEnemies(attacker, victim))
+            {
+                CSRollUtils.Blind(Core, victim, Runtime.Config.SwapOnHit.FlashSeconds);
+            }
         }
 
         return HookResult.Continue;

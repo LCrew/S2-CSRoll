@@ -319,7 +319,11 @@ public sealed class GameModifierButterflyEffect : GameModifierBase
         // get THIS roll's landing moment, or the timer would jump forward a full interval mid-roll.
         var landingRemaining = Math.Max(0f, _nextSwapTime.GetValueOrDefault(slot, now) - Runtime.Config.ButterflyEffect.SwapIntervalSeconds - now);
         PublishGauge(slot, flashed, landingRemaining);
-        SetHud(slot, BuildStatusHtml(flashed, landingRemaining), HudPriority);
+        if (!Runtime.UsesCustomHud(slot))
+        {
+            SetHud(slot, BuildStatusHtml(flashed, landingRemaining), HudPriority);
+        }
+
         CSRollUtils.PlaySoundToPlayer(player, Runtime.Config.SpinReveal.TickSoundEventName, Runtime.Config.SpinReveal.TickSoundVolume);
 
         spin.FrameIndex++;
@@ -343,7 +347,10 @@ public sealed class GameModifierButterflyEffect : GameModifierBase
 
         var remaining = Math.Max(0f, _nextSwapTime.GetValueOrDefault(slot, now) - now);
         PublishGauge(slot, activeName, remaining);
-        SetHud(slot, BuildStatusHtml(activeName, remaining), HudPriority);
+        if (!Runtime.UsesCustomHud(slot))
+        {
+            SetHud(slot, BuildStatusHtml(activeName, remaining), HudPriority);
+        }
     }
 
     /// <summary>The custom HUD's readout: what the carrier holds right now (flickering during a roll) and the countdown to the next one.</summary>

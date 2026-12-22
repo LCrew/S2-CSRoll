@@ -68,8 +68,33 @@ public abstract class GameModifierBase
     /// already hand-rolled independently - centralized here so future modifiers can't reintroduce the
     /// "empty AssignedSlots means everyone" footgun by forgetting the filter.
     /// </summary>
-    protected IEnumerable<IPlayer> GetAssignedPlayers() =>
-        Core.PlayerManager.GetAllValidPlayers().Where(p => IsAssignedTo(p.Slot));
+    protected IEnumerable<IPlayer> GetAssignedPlayers()
+    {
+        if (_assignedSlots.Count == 0)
+        {
+            return Core.PlayerManager.GetAllValidPlayers();
+        }
+
+        // Looks the holders up directly instead of filtering every player on the server - most tick
+        // loops run this 64 times a second for one or two holders. Over a copy of the set, since a
+        // loop body can take the modifier off someone; IsAssignedTo then skips them.
+        return PlayersIn(_assignedSlots.ToArray()).Where(p => IsAssignedTo(p.Slot));
+    }
+
+    /// <summary>GetAssignedPlayers, living players only.</summary>
+    protected IEnumerable<IPlayer> GetAliveAssignedPlayers() => GetAssignedPlayers().Where(p => p.IsAlive);
+
+    /// <summary>The valid players in these slots - for OnSlotsAdded/OnSlotsRemoved.</summary>
+    protected IEnumerable<IPlayer> PlayersIn(IEnumerable<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            if (Core.PlayerManager.GetPlayer(slot) is { IsValid: true } player)
+            {
+                yield return player;
+            }
+        }
+    }
 
     /// <summary>
     /// Shared TakeDamage.Pre victim-resolution pattern, duplicated near-identically across several
@@ -103,13 +128,18 @@ public abstract class GameModifierBase
 
     internal void Unregister()
     {
+        // Core and Runtime stay set: a reel can still be turning towards this modifier when it's disabled,
+        // and its description reads the live config through them. ModifierRuntime.TryActivate is what keeps
+        // an unregistered modifier from being activated.
         OnUnregistered();
-        Core = null!;
-        Runtime = null!;
         CvarConfig = null;
     }
 
-    internal void Activate(IEnumerable<int>? slots = null)
+    /// <summary>
+    /// Returns false when OnEnabled failed. Whatever it had already hooked or changed is undone, so the
+    /// modifier is simply off - rather than half-on, still ticking, and in no list that could stop it.
+    /// </summary>
+    internal bool Activate(IEnumerable<int>? slots = null)
     {
         if (slots is not null)
         {
@@ -127,10 +157,20 @@ public abstract class GameModifierBase
         Core.Logger.LogInformation("[CSRoll] ACTIVATING {Name} (slots=[{Slots}])", Name, string.Join(",", _assignedSlots));
 
         IsActive = true;
-        CvarConfig?.Apply();
-        OnEnabled();
+        try
+        {
+            CvarConfig?.Apply();
+            OnEnabled();
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.LogError(ex, "[CSRoll] {Name} failed to activate - switching it off again.", Name);
+            Deactivate();
+            return false;
+        }
 
         Core.Logger.LogInformation("[CSRoll] ACTIVATED {Name}", Name);
+        return true;
     }
 
     /// <summary>Adds more owning slots to an already-active per-player modifier (e.g. a second player rolls the same modifier this round) without re-running OnEnabled().</summary>
@@ -142,7 +182,7 @@ public abstract class GameModifierBase
             // Same breadcrumb pair as Activate, for the same reason: OnSlotsAdded is the OTHER entry
             // into a modifier's own code, and it is the one Mimic/ButterflyEffect drive mid-round.
             Core.Logger.LogInformation("[CSRoll] ADDING SLOTS to {Name} (slots=[{Slots}])", Name, string.Join(",", added));
-            OnSlotsAdded(added);
+            Guarded(() => OnSlotsAdded(added), nameof(OnSlotsAdded));
             Core.Logger.LogInformation("[CSRoll] ADDED SLOTS to {Name}", Name);
         }
     }
@@ -184,7 +224,7 @@ public abstract class GameModifierBase
         // carrier keeps a frozen fuel gauge on screen for the rest of the round.
         Runtime.ClearHudSection(this, slot);
 
-        OnSlotsRemoved([slot]);
+        Guarded(() => OnSlotsRemoved([slot]), nameof(OnSlotsRemoved));
     }
 
     /// <summary>
@@ -205,6 +245,13 @@ public abstract class GameModifierBase
     /// <summary>Publishes this modifier's persistent HUD block for one player. See ModifierRuntime._hudSections for why modifiers must not call SendCenterHTML directly for this.</summary>
     protected void SetHud(int slot, string html, int priority = 0) => Runtime.SetHudSection(this, slot, html, priority);
 
+    /// <summary>
+    /// Whether a center-HTML block for this player would be shown at all right now. Check it before
+    /// building one: players on the custom HUD read the gauge instead, and during a roll's reveal the
+    /// surface belongs to the reveal. The gauge has no such conflict, so publish that first.
+    /// </summary>
+    protected bool WantsCentreText(int slot) => !Runtime.IsModifierHudSuppressed(slot) && !Runtime.UsesCustomHud(slot);
+
     /// <summary>Whether another modifier is currently drawing its own HUD block for this player - see ModifierRuntime.HasHudSection.</summary>
     protected bool HasHud(GameModifierBase other, int slot) => Runtime.HasHudSection(other, slot);
 
@@ -213,10 +260,8 @@ public abstract class GameModifierBase
 
     /// <summary>
     /// Publishes this modifier's live readout for the custom HUD's gauge strip - the structured twin of
-    /// SetHud's center-HTML block, for players who use the custom HUD. Publish it alongside SetHud, but
-    /// before any IsModifierHudSuppressed early-out: that gate exists so center-HTML blocks don't fight
-    /// the roll reveal, and the custom HUD has no such conflict - skipping it would leave the gauge
-    /// blank for the whole reveal.
+    /// SetHud's center-HTML block, for players who use the custom HUD. Publish it before any WantsCentreText
+    /// early-out, or the gauge stays blank for exactly those players.
     /// </summary>
     protected void SetGauge(int slot, HudGauge gauge) => Runtime.SetHudGauge(this, slot, gauge);
 
@@ -247,18 +292,32 @@ public abstract class GameModifierBase
         // Mimic/ButterflyEffect revoke paths did not, so a crash on those routes was invisible.
         Core.Logger.LogInformation("[CSRoll] DEACTIVATING {Name} (slots=[{Slots}])", Name, string.Join(",", _assignedSlots));
 
-        OnDisabled();
+        // Guarded, so one failing cleanup can't leave this modifier active, or stop RemoveAllModifiers
+        // before the ones after it - which would then repeat at every round start.
+        Guarded(OnDisabled, nameof(OnDisabled));
 
         // Unconditional, so no modifier can leave a stale block on a player's HUD after it ends -
         // this is cleanup every HUD-drawing modifier would otherwise have to remember in its own
         // OnDisabled, and forgetting it leaves text on screen with nothing behind it.
         Runtime.ClearHudSections(this);
 
-        CvarConfig?.Remove();
+        Guarded(() => CvarConfig?.Remove(), "cvar rollback");
         IsActive = false;
         _assignedSlots.Clear();
 
         Core.Logger.LogInformation("[CSRoll] DEACTIVATED {Name}", Name);
+    }
+
+    private void Guarded(Action action, string step)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.LogError(ex, "[CSRoll] {Name}: {Step} failed.", Name, step);
+        }
     }
 
     protected virtual void OnRegistered() { }

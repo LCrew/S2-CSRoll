@@ -29,26 +29,36 @@ namespace CSRoll.Modifiers;
 /// reload event entirely: Clip1 is clamped down to at most 1, and reserve is topped back up to max
 /// whenever it's below max. Neither can drift away from "exactly 1 in the clip, full reserve always"
 /// for more than a tick, regardless of what order the native reload logic does its own ammo math in.
+///
+/// The upside: that one bullet hits for OnePerReload.DamageMultiplier times its damage.
 /// </summary>
-public sealed class GameModifierOnePerMag : GameModifierBase
+public sealed class GameModifierOnePerMag : GameModifierDamageMultiplier
 {
     public GameModifierOnePerMag()
     {
         Name = "OnePerReload";
-        Description = "1 bullet per reload";
+        Description = "1 bullet per reload, but it deals much more damage";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
         IncompatibleModifiers = ["InfiniteAmmo"];
     }
 
+    public override IReadOnlyDictionary<string, string>? DynamicTextTokens => new Dictionary<string, string> { ["mult"] = $"{Runtime.Config.OnePerReload.DamageMultiplier:0.##}x" };
+
+    protected override float GetDamageMultiplier() => Runtime.Config.OnePerReload.DamageMultiplier;
+
+    protected override bool BulletsOnly => true;
+
     protected override void OnEnabled()
     {
+        base.OnEnabled();
         Core.Event.OnTick += EnforceOnePerMag;
     }
 
     protected override void OnDisabled()
     {
         Core.Event.OnTick -= EnforceOnePerMag;
+        base.OnDisabled();
     }
 
     private void EnforceOnePerMag()
@@ -169,9 +179,9 @@ public sealed class GameModifierNoRecoil : GameModifierBase
 
     private void CancelAimPunch()
     {
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAliveAssignedPlayers())
         {
-            if (!IsAssignedTo(player.Slot) || player.PlayerPawn is not { IsValid: true } pawn)
+            if (player.PlayerPawn is not { IsValid: true } pawn)
             {
                 continue;
             }

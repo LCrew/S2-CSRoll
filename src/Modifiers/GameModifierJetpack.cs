@@ -139,6 +139,23 @@ public sealed class GameModifierJetpack : GameModifierBase
         }
     }
 
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            ForgetSlot(slot);
+            _fuel[slot] = Runtime.Config.Jetpack.MaxFuel;
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            ForgetSlot(slot);
+        }
+    }
+
     protected override void OnDisabled()
     {
         Core.GameHooks.Movement.AirAccelerate.Pre -= OnAirAccelerate;
@@ -332,9 +349,8 @@ public sealed class GameModifierJetpack : GameModifierBase
             return;
         }
 
-        // Stay off the center-HTML surface while the roll's own reveal owns it - see
-        // ModifierRuntime.IsModifierHudSuppressed.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(player.Slot))
         {
             return;
         }
@@ -349,13 +365,15 @@ public sealed class GameModifierJetpack : GameModifierBase
         return CSRollUtils.BuildGaugeHtml("Jetpack Fuel", "gold", ratio, CSRollUtils.GetGaugeBarColor(ratio), GaugeBarWidth);
     }
 
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
+    private void OnClientDisconnected(IOnClientDisconnectedEvent @event) => ForgetSlot(@event.PlayerId);
+
+    private void ForgetSlot(int slot)
     {
-        _fuel.Remove(@event.PlayerId);
-        _isHoldingSpace.Remove(@event.PlayerId);
-        _refillDelayRemaining.Remove(@event.PlayerId);
-        _nextGaugeUpdateTime.Remove(@event.PlayerId);
-        _thrustStartTime.Remove(@event.PlayerId);
-        _puffUntil.Remove(@event.PlayerId);
+        _fuel.Remove(slot);
+        _isHoldingSpace.Remove(slot);
+        _refillDelayRemaining.Remove(slot);
+        _nextGaugeUpdateTime.Remove(slot);
+        _thrustStartTime.Remove(slot);
+        _puffUntil.Remove(slot);
     }
 }

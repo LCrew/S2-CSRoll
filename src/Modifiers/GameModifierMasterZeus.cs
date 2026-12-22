@@ -107,12 +107,27 @@ public sealed class GameModifierMasterZeus : GameModifierBase
         _fireHookId = Core.GameEvent.HookPost<EventWeaponFire>(OnWeaponFire);
         _spawnHookId = Core.GameEvent.HookPost<EventPlayerSpawn>(OnPlayerSpawn);
 
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAliveAssignedPlayers())
         {
-            if (IsAssignedTo(player.Slot))
-            {
-                GiveZeus(player);
-            }
+            GiveZeus(player);
+        }
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            GiveZeus(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            _attackButtonWasDown.Remove(slot);
+            _lastZapTime.Remove(slot);
+            _lastLightningTime.Remove(slot);
         }
     }
 
@@ -167,9 +182,9 @@ public sealed class GameModifierMasterZeus : GameModifierBase
 
     private void OnTick()
     {
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAssignedPlayers())
         {
-            if (!IsAssignedTo(player.Slot) || player.PlayerPawn is not { IsValid: true } pawn ||
+            if (!player.IsAlive || player.PlayerPawn is not { IsValid: true } pawn ||
                 pawn.WeaponServices?.ActiveWeapon.Value is not { IsValid: true } weapon || weapon.DesignerName != TaserDesignerName)
             {
                 _attackButtonWasDown.Remove(player.Slot);

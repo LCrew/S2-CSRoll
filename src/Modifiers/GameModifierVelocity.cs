@@ -70,6 +70,11 @@ public abstract class GameModifierVelocity : GameModifierBase
         {
             Runtime.ConVarOverrides.Remove(this, slot);
         }
+
+        foreach (var player in PlayersIn(slots))
+        {
+            SetSpeedMultiplier(player, 1.0f);
+        }
     }
 
     protected override void OnDisabled()
@@ -228,12 +233,33 @@ public sealed class GameModifierHeavyBoots : GameModifierVelocity
 
         _spawnHookId = Core.GameEvent.HookPost<EventPlayerSpawn>(OnPlayerSpawn);
 
-        foreach (var player in Core.PlayerManager.GetAlive())
+        foreach (var player in GetAliveAssignedPlayers())
         {
-            if (IsAssignedTo(player.Slot))
-            {
-                GrantArmorAndHealth(player);
-            }
+            GrantArmorAndHealth(player);
+        }
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        base.OnSlotsAdded(slots);
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            GrantArmorAndHealth(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        base.OnSlotsRemoved(slots);
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive && _cachedOriginalArmor.ContainsKey(p.Slot)))
+        {
+            RevertArmorAndHealth(player);
+        }
+
+        foreach (var slot in slots)
+        {
+            _cachedOriginalArmor.Remove(slot);
+            _cachedOriginalHasHelmet.Remove(slot);
         }
     }
 

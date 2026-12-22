@@ -16,7 +16,7 @@ namespace CSRoll.Core;
 /// Owns the registered/active modifier lists and all add/remove/toggle/random-round business
 /// logic. Direct port of CSRollCore's non-command, non-game-event methods.
 /// </summary>
-public sealed class ModifierRuntime
+public sealed partial class ModifierRuntime
 {
     private readonly ISwiftlyCore _core;
     private readonly ICvarRollbackService _cvarService;
@@ -69,7 +69,6 @@ public sealed class ModifierRuntime
     /// mirroring the RollMode branches in ApplyRandomRoundsForRound ("Game" vs "Player"/"Team").
     /// </summary>
     private List<GameModifierBase>? _pendingGlobalModifiers;
-    private Dictionary<GameModifierBase, List<int>>? _pendingAssignedSlotsByModifier;
     private Dictionary<int, List<GameModifierBase>>? _pendingModifiersByPlayerSlot;
 
     /// <summary>
@@ -99,10 +98,11 @@ public sealed class ModifierRuntime
     /// <summary>Backs the spectator HUD's refresh throttle - keyed by the spectating player's own slot.</summary>
     private readonly Dictionary<int, float> _lastSpectatorHudUpdateTime = [];
 
-    private float _modifierHudSuppressedUntil;
+    /// <summary>Per player slot, so one player's !reroll doesn't blank everyone else's HUD too.</summary>
+    private readonly Dictionary<int, float> _modifierHudSuppressedUntil = [];
 
     /// <summary>
-    /// True while the roll's own center-HTML (spin, description wipe, and the reveal it lands on) owns
+    /// True while a player's own roll center-HTML (spin, description wipe, and the reveal it lands on) owns
     /// the screen. Every modifier that draws a persistent center-HTML HUD checks this and stays quiet
     /// until it clears.
     ///
@@ -112,7 +112,8 @@ public sealed class ModifierRuntime
     /// instant that modifier activates, which is exactly when the reveal is showing. The result is
     /// both flickering. Suppressing the HUDs for the reveal's own lifetime is the fix.
     /// </summary>
-    public bool IsModifierHudSuppressed => _core.Engine.GlobalVars.CurrentTime < _modifierHudSuppressedUntil;
+    public bool IsModifierHudSuppressed(int slot) =>
+        _modifierHudSuppressedUntil.TryGetValue(slot, out var until) && _core.Engine.GlobalVars.CurrentTime < until;
 
     /// <summary>
     /// How long the fully-resolved reveal is held. When the description wipes in, the wipe is part of
@@ -138,19 +139,29 @@ public sealed class ModifierRuntime
     /// </summary>
     public void ResetMapRelativeTimeState()
     {
-        _modifierHudSuppressedUntil = 0f;
+        _modifierHudSuppressedUntil.Clear();
+        _landedRolls.Clear();
+        MapSpots.Clear();
         _lastSpectatorHudUpdateTime.Clear();
         _lastModifierHudUpdateTime.Clear();
         _hudGauges.Clear();
     }
 
-    /// <summary>Extends the HUD blackout to at least <paramref name="seconds"/> from now - never shortens an existing one, so overlapping reveals can't cut each other short.</summary>
-    private void SuppressModifierHudFor(float seconds)
+    /// <summary>Extends one player's HUD blackout to at least <paramref name="seconds"/> from now - never shortens an existing one, so overlapping reveals can't cut each other short.</summary>
+    private void SuppressModifierHudFor(int slot, float seconds)
     {
         var until = _core.Engine.GlobalVars.CurrentTime + seconds;
-        if (until > _modifierHudSuppressedUntil)
+        if (until > _modifierHudSuppressedUntil.GetValueOrDefault(slot))
         {
-            _modifierHudSuppressedUntil = until;
+            _modifierHudSuppressedUntil[slot] = until;
+        }
+    }
+
+    private void SuppressModifierHudForAll(float seconds)
+    {
+        foreach (var player in _core.PlayerManager.GetAllValidPlayers())
+        {
+            SuppressModifierHudFor(player.Slot, seconds);
         }
     }
 
@@ -186,6 +197,12 @@ public sealed class ModifierRuntime
     /// <summary>Per-player convar overrides the server honours during that player's own simulation as well as on their client - see PlayerConVarOverrides. Shared by every modifier that needs one (BunnyHop, NoRecoil).</summary>
     public PlayerConVarOverrides ConVarOverrides { get; }
 
+    /// <summary>Max health set by modifiers, restored correctly however they overlap - see MaxHealthOverrides.</summary>
+    public MaxHealthOverrides MaxHealth { get; }
+
+    /// <summary>Safe random places on the current map (TeleportOnHit).</summary>
+    public MapSpots MapSpots { get; }
+
     /// <summary>
     /// The Panorama HUD, when the plugin has one installed. Every center-HTML surface below (the roll
     /// spin and reveal, the composed modifier blocks, the spectator panel) checks UsesCustomHud per
@@ -193,7 +210,7 @@ public sealed class ModifierRuntime
     /// </summary>
     public CustomHudService? CustomHud { get; set; }
 
-    private bool UsesCustomHud(int slot) => CustomHud?.UsesCustomHud(slot) == true;
+    public bool UsesCustomHud(int slot) => CustomHud?.UsesCustomHud(slot) == true;
 
     public ModifierRuntime(ISwiftlyCore core, CSRollConfig config, ICvarRollbackService cvarService)
     {
@@ -201,6 +218,8 @@ public sealed class ModifierRuntime
         Config = config;
         _cvarService = cvarService;
         ConVarOverrides = new PlayerConVarOverrides(core);
+        MaxHealth = new MaxHealthOverrides(core);
+        MapSpots = new MapSpots(core, slot => _activeModifiers.Any(m => m is GameModifierJetpack && ModifierAppliesToSlot(m, slot)));
         MinRandomRounds = config.MinRandomRounds;
         MaxRandomRounds = config.MaxRandomRounds;
         ModifierRarity.Logger = core.Logger;
@@ -255,6 +274,7 @@ public sealed class ModifierRuntime
 
         _core.Event.OnTick += RefreshSpectatorHud;
         _core.Event.OnTick += RefreshModifierHud;
+        _core.Event.OnTick += MapSpots.OnTick;
         _core.Event.OnClientDisconnected += OnClientDisconnected;
     }
 
@@ -322,6 +342,7 @@ public sealed class ModifierRuntime
     {
         _core.Event.OnTick -= RefreshSpectatorHud;
         _core.Event.OnTick -= RefreshModifierHud;
+        _core.Event.OnTick -= MapSpots.OnTick;
         _core.Event.OnClientDisconnected -= OnClientDisconnected;
 
         RemoveAllModifiers();
@@ -372,6 +393,12 @@ public sealed class ModifierRuntime
         _hudSections.Remove(@event.PlayerId);
         _hudGauges.Remove(@event.PlayerId);
         _lastModifierHudUpdateTime.Remove(@event.PlayerId);
+        _modifierHudSuppressedUntil.Remove(@event.PlayerId);
+
+        // A roll that hasn't landed yet leaves with them, instead of landing on whoever gets the slot next.
+        _pendingModifiersByPlayerSlot?.Remove(@event.PlayerId);
+        _spinningSlots.Remove(@event.PlayerId);
+        _landedRolls.Remove(@event.PlayerId);
 
         // Iterating a copy: an orphaned modifier is removed from _activeModifiers inside this loop.
         foreach (var modifier in _activeModifiers.ToList())
@@ -393,8 +420,11 @@ public sealed class ModifierRuntime
             modifier.RemoveAssignedSlot(@event.PlayerId);
         }
 
+        MaxHealth.Forget(@event.PlayerId);
+
         if (_core.PlayerManager.GetPlayer(@event.PlayerId) is { } player)
         {
+            ForgetSession(player.SessionId);
             var staleKeys = _lastRoundAssignedPerPlayer.Keys.Where(key => key.SessionId == player.SessionId).ToList();
             foreach (var key in staleKeys)
             {
@@ -422,6 +452,12 @@ public sealed class ModifierRuntime
 
         foreach (var player in _core.PlayerManager.GetAllValidPlayers())
         {
+            var slot = player.Slot;
+            if (_lastSpectatorHudUpdateTime.TryGetValue(slot, out var lastUpdate) && now - lastUpdate < Config.SpectatorHud.RefreshIntervalSeconds)
+            {
+                continue;
+            }
+
             // Bug fix: IPlayer.PlayerPawn is specifically the CCSPlayerPawn (alive game pawn), which
             // is gone once dead/spectating - ObserverServices only ever shows up on IPlayer.Pawn (the
             // general CBasePlayerPawn, whichever concrete pawn - game or observer - is currently
@@ -431,24 +467,9 @@ public sealed class ModifierRuntime
                 continue;
             }
 
-            var slot = player.Slot;
-            if (_lastSpectatorHudUpdateTime.TryGetValue(slot, out var lastUpdate) && now - lastUpdate < Config.SpectatorHud.RefreshIntervalSeconds)
-            {
-                continue;
-            }
-
-            // The custom HUD draws the watched player's modifiers into its own list instead.
-            if (UsesCustomHud(slot))
-            {
-                continue;
-            }
-
-            // Bug fix: this was the one persistent HUD missing the suppression gate every modifier
-            // HUD has. Refreshing 5x a second by default, it overwrote the roll's own spin and reveal
-            // for anyone dead or spectating during freeze time - which is most of the server at round
-            // start - so they never saw what was rolled. Exactly the flicker-fight the gate exists to
-            // stop; it just never got applied here.
-            if (IsModifierHudSuppressed)
+            // The custom HUD draws the watched player's modifiers into its own list instead. And like every
+            // modifier HUD, this one stays off the surface while the player's own roll reveal owns it.
+            if (IsModifierHudSuppressed(slot) || UsesCustomHud(slot))
             {
                 continue;
             }
@@ -524,7 +545,7 @@ public sealed class ModifierRuntime
         else
         {
             var count = RollRandomRoundCount(random);
-            if (AddRandomModifiers(count, out _, showBanner))
+            if (AddRandomModifiers(count, out _, showBanner, isRound: true))
             {
                 // When showBanner is false, AddRandomModifiers only selects the modifiers and stashes
                 // them as _pendingGlobalModifiers - _activeModifiers isn't updated until
@@ -660,7 +681,11 @@ public sealed class ModifierRuntime
 
             foreach (var (slot, modifiers) in modifiersByPlayerSlot)
             {
-                SendOwnModifiersChatMessage(_core.PlayerManager.GetPlayer(slot), modifiers);
+                if (_core.PlayerManager.GetPlayer(slot) is { IsValid: true } player)
+                {
+                    SendOwnModifiersChatMessage(player, modifiers);
+                    OnRollLanded(player, modifiers, isReroll: false);
+                }
             }
         }
         else
@@ -670,7 +695,6 @@ public sealed class ModifierRuntime
             // player what they'd gotten. Weapons vanished, players turned invisible, etc. with no
             // explanation on screen yet. Stash the roll instead; PlaySpinThenRevealActiveModifiersBanner
             // commits it exactly when each player's reveal lands.
-            _pendingAssignedSlotsByModifier = assignedSlotsByModifier;
             _pendingModifiersByPlayerSlot = modifiersByPlayerSlot;
         }
 
@@ -682,14 +706,61 @@ public sealed class ModifierRuntime
     {
         foreach (var (modifier, slots) in assignedSlotsByModifier)
         {
-            if (_activeModifiers.Contains(modifier))
+            TryActivate(modifier, slots);
+        }
+    }
+
+    /// <summary>
+    /// Puts a modifier into effect for these players, or for everyone when slots is null - activating it,
+    /// or adding the players to it when it's already running. False when it couldn't: it was disabled while
+    /// its roll was still spinning, or it failed to activate (logged, and switched off again).
+    /// </summary>
+    private bool TryActivate(GameModifierBase modifier, IReadOnlyCollection<int>? slots)
+    {
+        if (!_registeredModifiers.Contains(modifier))
+        {
+            return false;
+        }
+
+        if (_activeModifiers.Contains(modifier))
+        {
+            // Already running for everyone (no slots): adding some would narrow it down to just them.
+            if (slots is not null && modifier.AssignedSlots.Count > 0)
             {
                 modifier.AddAssignedSlots(slots);
             }
-            else
+
+            return true;
+        }
+
+        if (!modifier.Activate(slots))
+        {
+            return false;
+        }
+
+        _activeModifiers.Add(modifier);
+        return true;
+    }
+
+    /// <summary>
+    /// Re-applies everything that's active, for a round start without a new roll, keeping who each modifier
+    /// belongs to. Deactivating one can end another (Mimic and Butterfly Effect hand back what they gave
+    /// out) - that one is skipped, since re-activating it with no owner left would put it on the whole server.
+    /// </summary>
+    public void ReapplyActiveModifiers()
+    {
+        foreach (var modifier in _activeModifiers.ToList())
+        {
+            if (!_activeModifiers.Contains(modifier))
             {
-                modifier.Activate(slots);
-                _activeModifiers.Add(modifier);
+                continue;
+            }
+
+            var slots = modifier.AssignedSlots.ToList();
+            modifier.Deactivate();
+            if (!modifier.Activate(slots))
+            {
+                _activeModifiers.Remove(modifier);
             }
         }
     }
@@ -782,10 +853,12 @@ public sealed class ModifierRuntime
             var eligible = pool.Where(m => !taken.Contains(m) && MeetsTeamSizeRequirement(m, members.Count)).ToList();
             var fresh = eligible.Where(m => !members.Any(member => IsOnPlayerCooldown(member, m))).ToList();
 
-            var picked = PickCompatibleRandomModifiers(fresh, count, random);
+            // The whole team shares the roll, so it shares the luck too: due for one of them is due for all.
+            var luck = members.Select(LuckOf).ToList();
+            var picked = PickCompatibleRandomModifiers(fresh, count, random, luck);
             if (picked.Count < count)
             {
-                picked = PickCompatibleRandomModifiers(eligible, count, random);
+                picked = PickCompatibleRandomModifiers(eligible, count, random, luck);
             }
 
             picks[team] = picked;
@@ -803,10 +876,14 @@ public sealed class ModifierRuntime
             return [];
         }
 
-        var teamSize = player.Controller is { IsValid: true } controller ? _core.PlayerManager.GetInTeam(controller.Team).Count() : 0;
-        var eligiblePool = pool.Where(m => MeetsTeamSizeRequirement(m, teamSize) && !IsOnPlayerCooldown(player, m)).ToList();
+        return PickCompatibleRandomModifiers(EligibleForPlayer(pool, player), count, random, [LuckOf(player)]);
+    }
 
-        return PickCompatibleRandomModifiers(eligiblePool, count, random);
+    /// <summary>What this player may roll: their team is big enough for it, and they didn't have it too recently.</summary>
+    private List<GameModifierBase> EligibleForPlayer(IEnumerable<GameModifierBase> pool, IPlayer player)
+    {
+        var teamSize = player.Controller is { IsValid: true } controller ? _core.PlayerManager.GetInTeam(controller.Team).Count() : 0;
+        return pool.Where(m => MeetsTeamSizeRequirement(m, teamSize) && !IsOnPlayerCooldown(player, m)).ToList();
     }
 
     /// <summary>
@@ -829,8 +906,9 @@ public sealed class ModifierRuntime
     /// With rarity on, each pick is weighted instead: drop whatever conflicts with the picks so far,
     /// then ModifierRarity.PickWeighted from what's left. Weighting per pick, rather than one weighted
     /// order up front, keeps every tier at its configured share on the second and third pick too.
+    /// The first pick comes from GuaranteedPool, which is where bad-luck protection steps in.
     /// </summary>
-    private List<GameModifierBase> PickCompatibleRandomModifiers(List<GameModifierBase> eligiblePool, int count, Random random)
+    private List<GameModifierBase> PickCompatibleRandomModifiers(List<GameModifierBase> eligiblePool, int count, Random random, IReadOnlyCollection<Luck>? luck = null)
     {
         if (count <= 0 || eligiblePool.Count == 0)
         {
@@ -841,7 +919,8 @@ public sealed class ModifierRuntime
         {
             var weighted = new List<GameModifierBase>();
             var remaining = new List<GameModifierBase>(eligiblePool);
-            while (weighted.Count < count && ModifierRarity.PickWeighted(remaining, Config.Rarity, random) is { } pick)
+            while (weighted.Count < count &&
+                ModifierRarity.PickWeighted(weighted.Count == 0 ? GuaranteedPool(remaining, luck ?? []) : remaining, Config.Rarity, random) is { } pick)
             {
                 weighted.Add(pick);
                 remaining.RemoveAll(m => m == pick || m.CheckIfIncompatible(pick) || pick.CheckIfIncompatible(m));
@@ -985,21 +1064,21 @@ public sealed class ModifierRuntime
             return false;
         }
 
-        if (_activeModifiers.Contains(modifier))
+        if (ModifierAppliesToSlot(modifier, slot))
         {
-            if (ModifierAppliesToSlot(modifier, slot))
-            {
-                message = $"{CSRollUtils.GetModifierDisplayName(_core, modifier)} already applies to you.";
-                return false;
-            }
-
-            modifier.AddAssignedSlots([slot]);
+            message = $"{CSRollUtils.GetModifierDisplayName(_core, modifier)} already applies to you.";
+            return false;
         }
-        else
-        {
-            modifier.Activate([slot]);
-            _activeModifiers.Add(modifier);
 
+        var alreadyActive = _activeModifiers.Contains(modifier);
+        if (!TryActivate(modifier, [slot]))
+        {
+            message = $"{CSRollUtils.GetModifierDisplayName(_core, modifier)} failed to activate - see the server console.";
+            return false;
+        }
+
+        if (!alreadyActive)
+        {
             if (Config.ShowCentreMsg && _core.PlayerManager.GetPlayer(slot) is { IsValid: true } player)
             {
                 player.SendCenterHTML(CSRollUtils.BuildActivatingModifiersHtml(_core, [modifier], Config.SpinReveal, rarity: Config.Rarity), 6000);
@@ -1188,19 +1267,13 @@ public sealed class ModifierRuntime
 
             // Same gate every modifier HUD used to apply individually - stay off the surface while
             // the roll's own spin/reveal owns it. See IsModifierHudSuppressed.
-            if (IsModifierHudSuppressed)
-            {
-                continue;
-            }
-
-            var player = _core.PlayerManager.GetAllValidPlayers().FirstOrDefault(p => p.Slot == slot);
-            if (player is not { IsValid: true })
+            if (IsModifierHudSuppressed(slot))
             {
                 continue;
             }
 
             // Their gauges are on the custom HUD's strip instead - see GameModifierBase.SetGauge.
-            if (UsesCustomHud(slot))
+            if (_core.PlayerManager.GetPlayer(slot) is not { IsValid: true } player || UsesCustomHud(slot))
             {
                 continue;
             }
@@ -1287,22 +1360,7 @@ public sealed class ModifierRuntime
             return false;
         }
 
-        if (ModifierAppliesToSlot(modifier, slot) && _activeModifiers.Contains(modifier))
-        {
-            return false;
-        }
-
-        if (_activeModifiers.Contains(modifier))
-        {
-            modifier.AddAssignedSlots([slot]);
-        }
-        else
-        {
-            modifier.Activate([slot]);
-            _activeModifiers.Add(modifier);
-        }
-
-        return true;
+        return !ModifierAppliesToSlot(modifier, slot) && TryActivate(modifier, [slot]);
     }
 
     /// <summary>
@@ -1462,8 +1520,10 @@ public sealed class ModifierRuntime
         // spin-then-reveal to land) - cancel it too, or it would still activate later once that
         // scheduled reveal fires despite everything having just been cleared.
         _pendingGlobalModifiers = null;
-        _pendingAssignedSlotsByModifier = null;
         _pendingModifiersByPlayerSlot = null;
+        _spinningSlots.Clear();
+        _landedRolls.Clear();
+        _goldAnnouncedForTeam.Clear();
 
         if (_activeModifiers.Count == 0)
         {
@@ -1500,7 +1560,8 @@ public sealed class ModifierRuntime
         return false;
     }
 
-    public bool AddRandomModifiers(int modifierCount, out List<GameModifierBase> addedModifiers, bool showBanner = true)
+    /// <summary>One shared roll for everyone. A round's own roll (isRound) gets bad-luck protection; an admin's !addrandommodifier doesn't.</summary>
+    public bool AddRandomModifiers(int modifierCount, out List<GameModifierBase> addedModifiers, bool showBanner = true, bool isRound = false)
     {
         addedModifiers = [];
 
@@ -1525,7 +1586,7 @@ public sealed class ModifierRuntime
                 !_activeModifiers.Any(active => active.CheckIfIncompatible(m) || m.CheckIfIncompatible(active)))
             .ToList();
 
-        addedModifiers = PickCompatibleRandomModifiers(randomModifiersPool, modifierCount, new Random());
+        addedModifiers = PickCompatibleRandomModifiers(randomModifiersPool, modifierCount, new Random(), isRound ? [_gameLuck] : null);
 
         if (addedModifiers.Count == 0)
         {
@@ -1590,8 +1651,7 @@ public sealed class ModifierRuntime
 
         foreach (var modifier in modifiers)
         {
-            modifier.Activate();
-            _activeModifiers.Add(modifier);
+            TryActivate(modifier, null);
         }
     }
 
@@ -1612,10 +1672,8 @@ public sealed class ModifierRuntime
         // land at the exact moment each reveal does, so the mechanical effect and the reveal always
         // appear together - never before.
         var pendingGlobal = _pendingGlobalModifiers;
-        var pendingAssignedSlotsByModifier = _pendingAssignedSlotsByModifier;
         var pendingModifiersByPlayerSlot = _pendingModifiersByPlayerSlot;
         _pendingGlobalModifiers = null;
-        _pendingAssignedSlotsByModifier = null;
         _pendingModifiersByPlayerSlot = null;
 
         if (DebugMode)
@@ -1637,7 +1695,7 @@ public sealed class ModifierRuntime
 
         if (pendingModifiersByPlayerSlot is { Count: > 0 })
         {
-            RevealPerPlayerModifiers(pendingModifiersByPlayerSlot, pendingAssignedSlotsByModifier);
+            RevealPerPlayerModifiers(pendingModifiersByPlayerSlot, commitOnReveal: true);
             return;
         }
 
@@ -1681,7 +1739,7 @@ public sealed class ModifierRuntime
 
         if (modifiersByPlayerSlot.Count > 0)
         {
-            RevealPerPlayerModifiers(modifiersByPlayerSlot, assignedSlotsByModifier: null);
+            RevealPerPlayerModifiers(modifiersByPlayerSlot, commitOnReveal: false);
         }
     }
 
@@ -1704,22 +1762,18 @@ public sealed class ModifierRuntime
             {
                 foreach (var modifier in modifiers)
                 {
-                    // Bug fix: selection filters against _activeModifiers, but the commit happens
+                    // Bug fix (now inside TryActivate): selection filters against _activeModifiers, but the commit happens
                     // seconds later when the reveal lands - an admin !rolltoggle in between could
                     // have activated the same instance already. Re-activating doubles every
                     // OnEnabled subscription (OnTick fires twice, and the second HookPost overwrites
                     // the stored Guid so the first hook can never be unhooked) while Deactivate only
-                    // ever runs once. The per-player twin below already guards this way.
-                    if (_activeModifiers.Contains(modifier))
-                    {
-                        continue;
-                    }
-
-                    modifier.Activate();
-                    _activeModifiers.Add(modifier);
+                    // ever runs once.
+                    TryActivate(modifier, null);
                 }
 
                 _lastActiveModifiers = _activeModifiers.ToList();
+                RecordLuck(_gameLuck, modifiers, isReroll: false);
+                AnnounceGold("Everyone", modifiers);
             }
 
             foreach (var player in _core.PlayerManager.GetAllValidPlayers())
@@ -1752,77 +1806,85 @@ public sealed class ModifierRuntime
         }
     }
 
-    /// <summary>
-    /// Per-player reveal for a slot-to-modifiers assignment. When assignedSlotsByModifier is
-    /// non-null (a deferred round-start roll), each modifier is committed the first time any of its
-    /// owning slots' reveal lands - using the FULL slot set already known from the roll, not just
-    /// that one slot - so OnEnabled() sees every owner at once even though, in practice, every
-    /// slot's reveal runs the identical spin schedule and lands the same tick anyway. Later slots
-    /// sharing that modifier then just find it already active (AddAssignedSlots, no-op for OnEnabled).
-    /// </summary>
-    private void RevealPerPlayerModifiers(Dictionary<int, List<GameModifierBase>> modifiersByPlayerSlot, Dictionary<GameModifierBase, List<int>>? assignedSlotsByModifier)
+    private void RevealPerPlayerModifiers(Dictionary<int, List<GameModifierBase>> modifiersByPlayerSlot, bool commitOnReveal)
     {
-        var generation = _rollGeneration;
-
         foreach (var (slot, modifiers) in modifiersByPlayerSlot)
         {
-            if (modifiers.Count == 0)
+            RevealForPlayer(slot, modifiers, commitOnReveal);
+        }
+    }
+
+    /// <summary>
+    /// One player's reveal. With commitOnReveal (a roll that isn't in effect yet), the modifiers are applied
+    /// to this player the moment their own reel lands - and only to them. Players who share a modifier each
+    /// join it on their own landing (GameModifierBase.OnSlotsAdded): the two HUDs' reels run for different
+    /// times, and committing it for everyone on the first landing gave it to the others two seconds early.
+    /// </summary>
+    private void RevealForPlayer(int slot, List<GameModifierBase> modifiers, bool commitOnReveal, bool isReroll = false)
+    {
+        if (modifiers.Count == 0)
+        {
+            return;
+        }
+
+        var generation = _rollGeneration;
+        var sessionId = _core.PlayerManager.GetPlayer(slot)?.SessionId;
+        if (commitOnReveal)
+        {
+            _spinningSlots.Add(slot);
+        }
+
+        void Reveal()
+        {
+            // Bug fix: same generation guard as RevealGlobalModifiers - without it, a stale
+            // reveal from a roll superseded mid-animation could still Activate() its modifier
+            // after a newer roll already committed its own, leaving two modifiers active for
+            // the same player at once (the "first round after warmup ends" bug: CS2 fires
+            // EventRoundStart twice for that transition).
+            if (_rollGeneration != generation)
             {
-                continue;
+                return;
             }
 
-            void Reveal()
+            // Re-resolved rather than captured: this runs from a scheduler continuation at the end of the
+            // spin, by which point the player may have left - or someone new may be sitting in their slot.
+            if (_core.PlayerManager.GetPlayer(slot) is not { IsValid: true } player || player.SessionId != sessionId)
             {
-                // Bug fix: same generation guard as RevealGlobalModifiers - without it, a stale
-                // reveal from a roll superseded mid-animation could still Activate() its modifier
-                // after a newer roll already committed its own, leaving two modifiers active for
-                // the same player at once (the "first round after warmup ends" bug: CS2 fires
-                // EventRoundStart twice for that transition).
-                if (_rollGeneration != generation)
-                {
-                    return;
-                }
-
-                if (assignedSlotsByModifier is not null)
-                {
-                    foreach (var modifier in modifiers)
-                    {
-                        if (!_activeModifiers.Contains(modifier))
-                        {
-                            modifier.Activate(assignedSlotsByModifier[modifier]);
-                            _activeModifiers.Add(modifier);
-                        }
-                    }
-                }
-
-                // Re-resolved rather than captured: this runs from a scheduler continuation at the end
-                // of the spin, by which point the player may have disconnected.
-                if (_core.PlayerManager.GetPlayer(slot) is { IsValid: true } revealed)
-                {
-                    SendOwnModifiersChatMessage(revealed, modifiers);
-                    CSRollUtils.SendRevealFade(_core, revealed, Config.SpinReveal);
-                }
+                return;
             }
 
-            if (Config.ShowCentreMsg && UsesCustomHud(slot))
+            var landed = modifiers;
+            if (commitOnReveal)
             {
-                // The carousel lands on the same moment the center-HTML spin would, and commits
-                // through the same Reveal callback, so activation timing doesn't depend on which HUD
-                // a player uses.
-                CustomHud!.PlayRoll(slot, modifiers, Reveal);
+                _spinningSlots.Remove(slot);
+                landed = modifiers.Where(m => TryActivate(m, [slot])).ToList();
             }
-            else if (Config.ShowCentreMsg)
+
+            SendOwnModifiersChatMessage(player, landed);
+            CSRollUtils.SendRevealFade(_core, player, Config.SpinReveal);
+
+            if (commitOnReveal && landed.Count > 0)
             {
-                PlaySpinThenReveal(
-                    slot,
-                    () => CSRollUtils.BuildActivatingModifiersHtml(_core, modifiers, Config.SpinReveal, rarity: Config.Rarity),
-                    Reveal,
-                    progress => CSRollUtils.BuildActivatingModifiersHtml(_core, modifiers, Config.SpinReveal, progress, Config.Rarity));
+                OnRollLanded(player, landed, isReroll);
             }
-            else
-            {
-                Reveal();
-            }
+        }
+
+        if (Config.ShowCentreMsg && UsesCustomHud(slot))
+        {
+            // The carousel commits through the same Reveal callback, when it lands.
+            CustomHud!.PlayRoll(slot, modifiers, Reveal);
+        }
+        else if (Config.ShowCentreMsg)
+        {
+            PlaySpinThenReveal(
+                slot,
+                () => CSRollUtils.BuildActivatingModifiersHtml(_core, modifiers, Config.SpinReveal, rarity: Config.Rarity),
+                Reveal,
+                progress => CSRollUtils.BuildActivatingModifiersHtml(_core, modifiers, Config.SpinReveal, progress, Config.Rarity));
+        }
+        else
+        {
+            Reveal();
         }
     }
 
@@ -1864,7 +1926,7 @@ public sealed class ModifierRuntime
     {
         // Claim the center-HTML surface for the whole animation plus the reveal it lands on, so
         // modifier HUDs don't fight it - see IsModifierHudSuppressed.
-        SuppressModifierHudFor(EstimateRevealAnimationSeconds() + Config.SpinReveal.RevealDurationSeconds);
+        SuppressModifierHudFor(slot, EstimateRevealAnimationSeconds() + Config.SpinReveal.RevealDurationSeconds);
 
         if (!Config.SpinReveal.Enabled || _registeredModifiers.Count == 0)
         {
@@ -1899,7 +1961,7 @@ public sealed class ModifierRuntime
             {
                 // Re-armed at the exact moment the finished reveal goes up, so modifier HUDs
                 // return precisely when it disappears rather than on the up-front estimate.
-                SuppressModifierHudFor(RevealHoldMs() / 1000f);
+                SuppressModifierHudFor(slot, RevealHoldMs() / 1000f);
                 current.SendCenterHTML(buildFinalHtml(), RevealHoldMs());
             }
 
@@ -1947,8 +2009,9 @@ public sealed class ModifierRuntime
     /// </summary>
     private void PlayDescriptionScrambleFrame(int slot, int frameIndex, int totalFrames, Func<float, string> buildDescriptionFrame, Func<string> buildFinalHtml)
     {
+        // Already spinning again: an instant !reroll's reel owns the surface now.
         var current = _core.PlayerManager.GetPlayer(slot);
-        if (current is not { IsValid: true })
+        if (current is not { IsValid: true } || _spinningSlots.Contains(slot))
         {
             return;
         }
@@ -1957,7 +2020,7 @@ public sealed class ModifierRuntime
         {
             // Re-armed at the exact moment the finished reveal goes up, so modifier HUDs
             // return precisely when it disappears rather than on the up-front estimate.
-            SuppressModifierHudFor(RevealHoldMs() / 1000f);
+            SuppressModifierHudFor(slot, RevealHoldMs() / 1000f);
             current.SendCenterHTML(buildFinalHtml(), RevealHoldMs());
             return;
         }
@@ -1973,13 +2036,13 @@ public sealed class ModifierRuntime
     {
         // Claim the center-HTML surface for the whole animation plus the reveal it lands on, so
         // modifier HUDs don't fight it - see IsModifierHudSuppressed.
-        SuppressModifierHudFor(EstimateRevealAnimationSeconds() + Config.SpinReveal.RevealDurationSeconds);
+        SuppressModifierHudForAll(EstimateRevealAnimationSeconds() + Config.SpinReveal.RevealDurationSeconds);
 
         if (!Config.SpinReveal.Enabled || _registeredModifiers.Count == 0)
         {
             // Re-armed at the exact moment the finished reveal goes up, so modifier HUDs
             // return precisely when it disappears rather than on the up-front estimate.
-            SuppressModifierHudFor(RevealHoldMs() / 1000f);
+            SuppressModifierHudForAll(RevealHoldMs() / 1000f);
             ShowCentreToClassicHud(buildFinalHtml(), RevealHoldMs());
             onRevealed();
             return;
@@ -2003,7 +2066,7 @@ public sealed class ModifierRuntime
             {
                 // Re-armed at the exact moment the finished reveal goes up, so modifier HUDs
                 // return precisely when it disappears rather than on the up-front estimate.
-                SuppressModifierHudFor(RevealHoldMs() / 1000f);
+                SuppressModifierHudForAll(RevealHoldMs() / 1000f);
                 ShowCentreToClassicHud(buildFinalHtml(), RevealHoldMs());
             }
 
@@ -2031,7 +2094,7 @@ public sealed class ModifierRuntime
         {
             // Re-armed at the exact moment the finished reveal goes up, so modifier HUDs
             // return precisely when it disappears rather than on the up-front estimate.
-            SuppressModifierHudFor(RevealHoldMs() / 1000f);
+            SuppressModifierHudForAll(RevealHoldMs() / 1000f);
             ShowCentreToClassicHud(buildFinalHtml(), RevealHoldMs());
             return;
         }

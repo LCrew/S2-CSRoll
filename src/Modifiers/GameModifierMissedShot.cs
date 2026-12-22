@@ -4,6 +4,8 @@ using SwiftlyS2.Shared.Misc;
 using SwiftlyS2.Shared.Players;
 using SwiftlyS2.Shared.SchemaDefinitions;
 
+using CSRoll.Core;
+
 namespace CSRoll.Modifiers;
 
 /// <summary>
@@ -102,15 +104,52 @@ public abstract class GameModifierMissedShot : GameModifierBase
     }
 }
 
+/// <summary>A miss drops the weapon. The upside: a kill refills its magazine and gives some health back.</summary>
 public sealed class GameModifierButterfingers : GameModifierMissedShot
 {
+    private Guid _deathHookId;
+
     public GameModifierButterfingers()
     {
         Name = "Butterfingers";
-        Description = "Weapons are dropped on missed shots";
+        Description = "Weapons are dropped on missed shots, but kills refill your magazine and heal you";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
         IncompatibleModifiers = ["BoomerangBullets"];
+    }
+
+    public override IReadOnlyDictionary<string, string>? DynamicTextTokens => new Dictionary<string, string> { ["hp"] = $"{Runtime.Config.Butterfingers.KillHealth}" };
+
+    protected override void OnEnabled()
+    {
+        base.OnEnabled();
+        _deathHookId = Core.GameEvent.HookPost<EventPlayerDeath>(OnPlayerDeath);
+    }
+
+    protected override void OnDisabled()
+    {
+        Core.GameEvent.Unhook(_deathHookId);
+        base.OnDisabled();
+    }
+
+    private HookResult OnPlayerDeath(EventPlayerDeath @event)
+    {
+        if (@event.AttackerPlayer is not { IsValid: true, IsAlive: true } killer || !IsAssignedTo(killer.Slot) ||
+            @event.UserIdPlayer is not { IsValid: true } victim || !CSRollUtils.AreEnemies(killer, victim))
+        {
+            return HookResult.Continue;
+        }
+
+        CSRollUtils.Heal(killer, Runtime.Config.Butterfingers.KillHealth);
+
+        if (killer.PlayerPawn?.WeaponServices?.ActiveWeapon.Value is { IsValid: true } weapon &&
+            weapon.PlayerWeaponVData is { IsValid: true } vData && weapon.Clip1 >= 0 && weapon.Clip1 < vData.MaxClip1)
+        {
+            weapon.Clip1 = vData.MaxClip1;
+            weapon.Clip1Updated();
+        }
+
+        return HookResult.Continue;
     }
 
     protected override void OnMissedShot(IPlayer player)
@@ -130,38 +169,31 @@ public sealed class GameModifierButterfingers : GameModifierMissedShot
 /// outright at the base 100 HP, reported as dying far too quickly to meaningfully play the modifier.
 /// Config.BoomerangBullets.BonusHealth (default 250) is granted on activation and every spawn, restored to
 /// normal on disable, giving enough of a buffer to survive a miss or two with a heavy weapon.
+///
+/// The upside: hits on enemies give back BoomerangBullets.HitHealShare of their damage as health.
 /// </summary>
 public sealed class GameModifierBoomerangBullets : GameModifierMissedShot
 {
-    private readonly Dictionary<int, int> _cachedOriginalMaxHealth = [];
     private Guid _spawnHookId;
+    private Guid _healHookId;
 
     public GameModifierBoomerangBullets()
     {
         Name = "BoomerangBullets";
-        Description = "You take the damage from your missed shots - extra health to compensate";
+        Description = "You take the damage from your missed shots, but hits heal you - extra health to compensate";
         SupportsRandomRounds = true;
         SupportsPerPlayerRandomization = true;
         IncompatibleModifiers = ["Butterfingers"];
     }
 
-    protected override void OnRegistered()
-    {
-        base.OnRegistered();
-        Core.Event.OnClientDisconnected += OnClientDisconnected;
-    }
-
-    protected override void OnUnregistered()
-    {
-        Core.Event.OnClientDisconnected -= OnClientDisconnected;
-        base.OnUnregistered();
-    }
+    public override IReadOnlyDictionary<string, string>? DynamicTextTokens => new Dictionary<string, string> { ["heal"] = $"{Runtime.Config.BoomerangBullets.HitHealShare * 100f:0}%" };
 
     protected override void OnEnabled()
     {
         base.OnEnabled();
 
         _spawnHookId = Core.GameEvent.HookPost<EventPlayerSpawn>(OnPlayerSpawn);
+        _healHookId = Core.GameEvent.HookPost<EventPlayerHurt>(HealFromHit);
 
         foreach (var player in GetAssignedPlayers())
         {
@@ -172,18 +204,26 @@ public sealed class GameModifierBoomerangBullets : GameModifierMissedShot
     protected override void OnDisabled()
     {
         Core.GameEvent.Unhook(_spawnHookId);
+        Core.GameEvent.Unhook(_healHookId);
 
-        foreach (var slot in _cachedOriginalMaxHealth.Keys.ToList())
-        {
-            if (Core.PlayerManager.GetPlayer(slot) is { IsValid: true } player)
-            {
-                RestoreHealth(player);
-            }
-        }
-
-        _cachedOriginalMaxHealth.Clear();
-
+        Runtime.MaxHealth.RemoveAll(this);
         base.OnDisabled();
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            ApplyBonusHealth(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            Runtime.MaxHealth.Remove(this, slot);
+        }
     }
 
     private HookResult OnPlayerSpawn(EventPlayerSpawn @event)
@@ -196,35 +236,19 @@ public sealed class GameModifierBoomerangBullets : GameModifierMissedShot
         return HookResult.Continue;
     }
 
-    private void ApplyBonusHealth(IPlayer player)
+    private HookResult HealFromHit(EventPlayerHurt @event)
     {
-        if (player.PlayerPawn is not { IsValid: true } pawn)
+        if (@event.AttackerPlayer is { IsValid: true } attacker && IsAssignedTo(attacker.Slot) &&
+            @event.UserIdPlayer is { IsValid: true } victim && CSRollUtils.AreEnemies(attacker, victim))
         {
-            return;
+            CSRollUtils.Heal(attacker, (int)MathF.Round(@event.ActualDmgHealth * Runtime.Config.BoomerangBullets.HitHealShare));
         }
 
-        _cachedOriginalMaxHealth[player.Slot] = pawn.MaxHealth;
-
-        var health = Runtime.Config.BoomerangBullets.BonusHealth;
-        pawn.MaxHealth = health;
-        pawn.MaxHealthUpdated();
-        pawn.Health = health;
-        pawn.HealthUpdated();
+        return HookResult.Continue;
     }
 
-    private void RestoreHealth(IPlayer player)
-    {
-        if (player.PlayerPawn is not { IsValid: true } pawn)
-        {
-            return;
-        }
-
-        var originalMaxHealth = _cachedOriginalMaxHealth.TryGetValue(player.Slot, out var cached) ? cached : 100;
-        pawn.MaxHealth = originalMaxHealth;
-        pawn.MaxHealthUpdated();
-        pawn.Health = Math.Min(pawn.Health, originalMaxHealth);
-        pawn.HealthUpdated();
-    }
+    private void ApplyBonusHealth(IPlayer player) =>
+        Runtime.MaxHealth.Apply(this, player, Runtime.Config.BoomerangBullets.BonusHealth);
 
     protected override void OnMissedShot(IPlayer player)
     {
@@ -238,11 +262,5 @@ public sealed class GameModifierBoomerangBullets : GameModifierMissedShot
         // Bug fix: passing no inflictor/attacker meant this self-damage never actually applied
         // in testing - self-inflicted damage needs a valid attacker/inflictor entity reference.
         player.TakeDamage(vData.Damage, DamageTypes_t.DMG_GENERIC, pawn, pawn);
-    }
-
-    /// <summary>Bug fix: this class's own _cachedOriginalMaxHealth was only ever cleared in OnDisabled - a mid-round disconnect left a stale entry a reconnecting player into the same slot could briefly inherit.</summary>
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
-    {
-        _cachedOriginalMaxHealth.Remove(@event.PlayerId);
     }
 }

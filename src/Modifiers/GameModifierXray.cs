@@ -12,76 +12,34 @@ using CSRoll.Core;
 namespace CSRoll.Modifiers;
 
 /// <summary>
-/// Wallhack. Three independent mechanisms, each behind its own config switch:
+/// Wallhack. Two independent mechanisms, each behind its own config switch, both on by default:
 ///
-/// 1. Radar spotting (Xray.RadarSpotting, ON) - every enemy is continuously marked as spotted for
-///    the x-ray holder alone via CCSPlayerPawn.EntitySpottedState.SpottedByMask, a per-viewer
-///    bitmask the engine already maintains. Per-viewer and exact, but radar contacts only.
+/// 1. Glow props (Xray.GlowProps) - the through-wall outlines: a glowing duplicate of each player's
+///    model, bone-merged to them and transmitted only to holders. CS2 has no per-viewer glow on a real
+///    pawn, so a separate prop with its own transmit state is what keeps the outline private.
+/// 2. Radar spotting (Xray.RadarSpotting) - everyone is continuously marked as spotted for the holder
+///    alone, through the per-viewer bitmask in CCSPlayerPawn.EntitySpottedState.SpottedByMask.
 ///
-/// 2. Pawn glow (Xray.GlowRealPawn, ON) - through-wall outlines written straight onto the real
-///    pawns' CGlowProperty. Same class of operation as (1): no entities, nothing deferred. CS2 has
-///    no per-viewer glow, so GlowTeam limits it to the holder's team and their teammates see it
-///    too; that is the accepted price of a mechanism that does not crash.
+/// Rules the glow half paid for in server crashes - keep to them:
+/// - Never call the parent GlowUpdated(). Only the per-field notifiers (GlowTypeUpdated, ...). The parent
+///   one corrupted the networked state, and whichever engine call came next took the server down.
+/// - Give the prop its model and origin as spawn keyvalues. Spawned bare and SetModel'd afterwards it has
+///   no render bounds, and crashed on the first Teleport.
+/// - Check CSRollUtils.IsUsableHandle on schema subobjects, not IsValid: an unresolved field still reports
+///   IsValid with an all-ones address.
+/// - Remember props by entity index and re-check the designer name on every use. The engine deletes props on
+///   its own and reuses indices, and despawning a stranger's entity is an instant crash.
 ///
-/// 3. Glow props (Xray.GlowProps, OFF - KNOWN BROKEN) - a glowing duplicate of each target's model,
-///    transmitted only to holders. This is the only way to get per-viewer outlines, and it has
-///    never survived contact with a live server. Nine crashes across eight distinct engine calls.
-///    After the rewrite below the fault moved from EXCEPTION_ACCESS_VIOLATION_EXEC at "ibute" to
-///    EXCEPTION_ACCESS_VIOLATION_READ at 0xFFFFFFFFFFFFFFFF in the tick path, which means
-///    GetEntityByIndex returned a wrapper that passed IsValid over memory the engine had already
-///    freed. The engine deletes these props on its own and IsValid does not detect it, so there is
-///    no guard that makes this safe from managed code. Left in, off, for anyone who wants to keep
-///    digging - mechanism (2) is the supported way to get outlines.
-///
-/// The glow half was rebuilt from scratch after the original crashed the server at four
-/// progressively later points. That original was ported from a CounterStrikeSharp plugin and
-/// carried three things across that this codebase could never explain, all of which are now gone:
-///
-/// - A TWO-PROP RELAY CHAIN (pawn -> invisible relay -> visible glow) parented with
-///   AcceptInput("FollowEntity"). Entity-I/O parenting is not documented in SwiftlyS2 at all, and
-///   the final crash was inside that exact call: EXCEPTION_ACCESS_VIOLATION_EXEC jumping to
-///   0x0000006574756269, an address whose bytes spell "ibute" - a virtual dispatch through a
-///   pointer read out of string data. It reproduced at a byte-identical address across separate
-///   runs, so not random heap reuse but a deterministic bad read, and it happened with BOTH props
-///   verified IsValid on the line immediately before. No managed-side guard can prevent a fault
-///   inside the engine's own input handler, so the call is gone rather than guarded. Position is
-///   synced per tick with Teleport instead, which needs no parenting, no relay, and halves the
-///   entity count. The old code's own comment says per-tick tracking was tried once and "didn't
-///   behave as wanted" - almost certainly because of the modelless-spawn bug below, which would
-///   have left it with no render bounds to draw.
-///
-/// - A MODELLESS SPAWN. DispatchSpawn was called with an empty CEntityKeyValues, and the engine
-///   printed "prop_dynamic at (0.000, 0.000, 0.000) has no model name!" on every spawn for the
-///   entire life of this feature. SetModel afterwards attaches a model but never re-runs the
-///   spawn-time setup that builds render and collision bounds from it. Model and origin now go
-///   through the spawn keyvalues, which is what the SwiftlyS2 docs show.
-///
-/// - A RAW WRITE clearing bit 2 of CEntityIdentity.m_flags, plus Spawnflags = 256, both copied
-///   verbatim with their semantics undocumented by that code's own admission. m_flags is the
-///   engine's per-entity lifecycle bookkeeping. Both are gone; Xray.ClearIdentityFlagBit2 can put
-///   the identity write back for anyone who wants to test whether it was load-bearing.
-///
-/// Interaction with invisibility: SetupXray grants every holder's slot into CSRollUtils' shared
-/// x-ray registry, which GameModifierInvisibleBase reads to exempt those viewers from its own
-/// transmit block - so a Wallhack holder sees players hidden by ConditionalInvisibility/Vanish
-/// too, not just their outline. That grant is independent of both switches above.
+/// Interaction with invisibility: every holder is also granted into CSRollUtils' shared x-ray registry,
+/// which GameModifierInvisibleBase reads to exempt those viewers from its own transmit block - so a
+/// Wallhack holder sees players hidden by ConditionalInvisibility/Vanish too.
 /// </summary>
 public abstract class GameModifierXrayBase : GameModifierBase
 {
-    // Alpha given explicitly. Color has a three-argument overload and these used it, so the alpha
-    // byte was whatever that constructor defaults to - and a glow colour with zero alpha renders as
-    // nothing at all, which is one of the two candidate explanations for the outline never
-    // appearing once the crash was out of the way.
+    // Alpha given explicitly - a glow colour with zero alpha draws nothing.
     private static readonly Color TerroristGlowColor = new(255, 165, 0, 255);
     private static readonly Color CounterTerroristGlowColor = new(135, 206, 235, 255);
-    /// <summary>
-    /// White at alpha 1 - the model itself is meant to be invisible so that ONLY its glow outline
-    /// draws. This was new(1, 255, 255, 255), which with a Color(r, g, b, a) constructor is
-    /// r=1 g=255 b=255 a=255: fully opaque cyan. That is exactly the solid teal duplicate that
-    /// appeared once the crash was fixed and the props finally rendered. The intent had always been
-    /// alpha 1; the arguments were simply in the wrong order, and nobody could see it because the
-    /// path had never survived long enough to draw anything.
-    /// </summary>
+    /// <summary>Alpha 1: the duplicate itself is meant to be invisible, so that only its outline draws.</summary>
     private static readonly Color GlowPropRenderColor = new(255, 255, 255, 1);
 
     /// <summary>CGlowProperty.GlowType value for a through-wall outline.</summary>
@@ -100,58 +58,13 @@ public abstract class GameModifierXrayBase : GameModifierBase
 
     /// <summary>
     /// Target slot -> the invisible relay prop that bone-merges to the real pawn, with the glow prop
-    /// bone-merged to it in turn.
-    ///
-    /// The relay is back because FollowEntity is back, and FollowEntity is back because it was never
-    /// what crashed. In v1.39.3 the trace shows "relay FollowEntity -> pawn" completing normally and
-    /// "glow FollowEntity -> relay" dying - and the only thing between them was glow.GlowUpdated().
-    /// That notifier corrupted the networked state and the next engine call to walk it took the
-    /// blame. With the notifier gone the input is safe, which matters enormously: FollowEntity does
-    /// not merely track position, it bone-merges, so the duplicate is driven by the real pawn's
-    /// animation graph. Per-tick Teleport can only copy origin and angles, which is why v1.42.0's
-    /// outline stood in its spawn pose while the player ran around inside it.
+    /// bone-merged to it in turn. The merge (the FollowEntity input) is what makes the outline copy the
+    /// player's animation; moving a prop along with Teleport left it standing in its spawn pose.
     /// </summary>
     private readonly Dictionary<int, uint> _relayEntityIndex = [];
 
     /// <summary>Slots whose prop build failed, so the per-tick loop does not retry it 64 times a second forever.</summary>
     private readonly HashSet<int> _glowPropBuildFailed = [];
-
-    /// <summary>
-    /// Ticks still to trace in full detail after activation.
-    ///
-    /// The schema probe in SetupXray comes back clean - every field resolves to a sane address with
-    /// the right element count - and it runs BEFORE the first tick, which is where the server dies.
-    /// So the fault is a specific call in the tick path, not a bad offset, and the only way to name
-    /// it is to log every sub-step of the first few ticks and then go quiet. At 64 ticks a second
-    /// this cannot stay on, hence the countdown.
-    /// </summary>
-    private int _traceTicksRemaining;
-
-    /// <summary>
-    /// Which mechanism this activation is allowed to run. Cycles 1 -> 2 -> 3 across activations.
-    ///
-    /// Every crash so far has had at least two mechanisms live at once, so radar spotting and pawn
-    /// glow have never been told apart. Rather than ask for another round of config juggling, the
-    /// modifier isolates them itself: the first activation after a plugin load runs RADAR ONLY, and
-    /// only if that survives does the next activation try PAWN GLOW ONLY, then both.
-    ///
-    /// A crash resets the server and therefore this counter, which is exactly the behaviour wanted -
-    /// it means the first thing tested after any crash is always radar alone. If radar alone
-    /// crashes, radar is the culprit and nothing else needs eliminating.
-    /// </summary>
-    private static int _isolationPhase;
-
-    /// <summary>Separates the field WRITE from the network-state notifier that follows it. Both cross into the engine and only one of them can be the one that faults.</summary>
-    private void Trace(string step)
-    {
-        // Gated behind DebugMode as well as the tick countdown. These lines existed to find a crash
-        // that is now fixed; leaving them unconditional put ~20 lines in the console on every single
-        // Wallhack activation, every round.
-        if (_traceTicksRemaining > 0 && Runtime.DebugMode)
-        {
-            Core.Logger.LogInformation("[CSRoll] XRAY tick trace: {Step}", step);
-        }
-    }
 
     protected override void OnRegistered()
     {
@@ -167,8 +80,6 @@ public abstract class GameModifierXrayBase : GameModifierBase
 
     protected override void OnEnabled()
     {
-        _traceTicksRemaining = 3;
-        _isolationPhase++;
         Core.Event.OnTick += OnTick;
         SetupXray();
     }
@@ -177,9 +88,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
     {
         Core.Event.OnTick -= OnTick;
 
-        // Both before CachedXrayEnabledSlots is cleared below - it is what they are keyed off.
-        ClearRadarSpotting();
-        ClearPawnGlow();
+        ClearRadarSpotting(CachedXrayEnabledSlots);
 
         foreach (var slot in _glowPropEntityIndex.Keys.ToList())
         {
@@ -207,78 +116,6 @@ public abstract class GameModifierXrayBase : GameModifierBase
                 CSRollUtils.GrantXrayVision(player.Slot);
             }
         }
-
-        if (Runtime.DebugMode)
-        {
-            Core.Logger.LogInformation(
-                "[CSRoll] XRAY: {Count} viewer(s) granted x-ray. RadarSpotting={Radar}, GlowRealPawn={PawnGlow}, GlowProps={Glow}.",
-                CachedXrayEnabledSlots.Count, Runtime.Config.Xray.RadarSpotting, Runtime.Config.Xray.GlowRealPawn, Runtime.Config.Xray.GlowProps);
-        }
-
-        if (Runtime.DebugMode)
-        {
-            Core.Logger.LogInformation("[CSRoll] XRAY: {What}", DescribeIsolationPhase());
-            LogSchemaResolution();
-        }
-    }
-
-    /// <summary>Human-readable name of what the current isolation phase permits.</summary>
-    private string DescribeIsolationPhase() =>
-        "GLOW PROPS - duplicate models, per-field notifiers only, no parent GlowUpdated anywhere";
-
-    // Radar spotting is settled - phase 1 ran it alone and survived, phase 2 skipped it and still
-    // crashed - so it is always on now. The cycle moved to the open question instead: WHICH
-    // notification path makes the engine fall over.
-    //
-    // Every glow attempt to date called the parent pawn.GlowUpdated(), either alone (v1.41.3+) or
-    // alongside the per-field ones (v1.41.2 and earlier). Both crash. The combination never tried
-    // is per-field notifiers WITHOUT the parent, and writing the fields with no notifier at all.
-    // If CCSPlayerPawn does not actually replicate m_Glow as a whole, the parent notifier is
-    // marking a field path the encoder has no entry for, which would fault exactly where this
-    // does - in the post-tick encode pass rather than at the call.
-    private bool RadarAllowedThisActivation => true;
-
-    private bool PawnGlowAllowedThisActivation => true;
-
-    private int GlowNotifierStrategy => 1;
-
-    /// <summary>
-    /// Prints the addresses the schema fields this modifier writes actually resolve to, once per
-    /// activation, for the first live pawn.
-    ///
-    /// This exists because the crash hunt reached a point where every managed guard was in place and
-    /// the server still died reading 0xFFFFFFFFFFFFFFFF. That address is what an UNRESOLVED schema
-    /// field looks like, and it means the question is no longer "which of my calls is wrong" but
-    /// "do these fields resolve at all against the CS2 build this server is running". An address of
-    /// 0 or -1 here says SwiftlyS2's schema data disagrees with the game binary, which no amount of
-    /// plugin code can fix - the fix would be a SwiftlyS2 update.
-    /// </summary>
-    private void LogSchemaResolution()
-    {
-        foreach (var player in Core.PlayerManager.GetAlive())
-        {
-            if (player.PlayerPawn is not { } pawn || !CSRollUtils.IsUsableHandle(pawn))
-            {
-                continue;
-            }
-
-            var spotted = pawn.EntitySpottedState;
-            var glow = pawn.Glow;
-
-            Core.Logger.LogInformation(
-                "[CSRoll] XRAY schema check on slot {Slot}: pawn=0x{Pawn:X} EntitySpottedState=0x{Spotted:X} (usable={SpottedOk}) SpottedByMask=0x{Mask:X} (usable={MaskOk}, count={Count}) Glow=0x{Glow:X} (usable={GlowOk})",
-                player.Slot,
-                pawn.Address,
-                spotted.Address, CSRollUtils.IsUsableHandle(spotted),
-                CSRollUtils.IsUsableHandle(spotted) ? spotted.SpottedByMask.Address : IntPtr.Zero,
-                CSRollUtils.IsUsableHandle(spotted) && CSRollUtils.IsUsableHandle(spotted.SpottedByMask),
-                CSRollUtils.IsUsableHandle(spotted) && CSRollUtils.IsUsableHandle(spotted.SpottedByMask) ? spotted.SpottedByMask.ElementCount : -1,
-                glow.Address, CSRollUtils.IsUsableHandle(glow));
-
-            return;
-        }
-
-        Core.Logger.LogInformation("[CSRoll] XRAY schema check: no live pawn to probe yet.");
     }
 
     protected virtual bool CheckEnableXray(IPlayer viewer) => false;
@@ -313,6 +150,8 @@ public abstract class GameModifierXrayBase : GameModifierBase
     /// </summary>
     protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
     {
+        ClearRadarSpotting(slots);
+
         foreach (var slot in slots)
         {
             if (CachedXrayEnabledSlots.Remove(slot))
@@ -329,223 +168,12 @@ public abstract class GameModifierXrayBase : GameModifierBase
             return;
         }
 
-        Trace($"tick {4 - _traceTicksRemaining} begin");
         RefreshRadarSpotting();
-        Trace("radar done");
-        RefreshPawnGlow();
-        Trace("pawn glow done");
         RefreshGlowProps();
-        Trace($"tick {4 - _traceTicksRemaining} end - engine now processes the frame");
-
-        if (_traceTicksRemaining > 0)
-        {
-            _traceTicksRemaining--;
-        }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Mechanism 3: glow on the real pawns
-    // ---------------------------------------------------------------------------------------
-
-    /// <summary>
-    /// Draws the through-wall outline on the REAL player pawns rather than on duplicate props.
-    ///
-    /// This is what GlowProps was trying to achieve, done without creating anything: CGlowProperty
-    /// is written on pawns the engine already owns, exactly like RadarSpotting writes
-    /// EntitySpottedState. No entity creation, no entity I/O, no despawn, no deferred callback -
-    /// none of the surface that made the prop chain fail at eight different engine calls.
-    ///
-    /// The compromise is visibility. CS2 has no per-viewer glow; glow is a property of the entity,
-    /// and GlowTeam is the finest filter the engine exposes, so the holder's teammates see the
-    /// outlines too. That is accepted deliberately as the price of a mechanism that works. If
-    /// holders span both teams there is no team value that would exclude anyone, so this refuses to
-    /// draw rather than handing the whole server a wallhack.
-    /// </summary>
-    private void RefreshPawnGlow()
-    {
-        if (!Runtime.Config.Xray.GlowRealPawn || !PawnGlowAllowedThisActivation)
-        {
-            return;
-        }
-
-        if (ResolveGlowAudienceTeam() is not { } audienceTeam)
-        {
-            return;
-        }
-
-        foreach (var target in Core.PlayerManager.GetAlive())
-        {
-            if (CachedXrayEnabledSlots.Contains(target.Slot) ||
-                target.PlayerPawn is not { } pawn ||
-                !CSRollUtils.IsUsableHandle(pawn))
-            {
-                continue;
-            }
-
-            Trace($"pawnglow: applying to slot {target.Slot} (bot={target.IsFakeClient}, connected={target.ConnectedTime}s)");
-            ApplyPawnGlow(pawn, target, audienceTeam);
-            Trace($"pawnglow: applied to slot {target.Slot}");
-        }
-    }
-
-    /// <summary>
-    /// Which team is allowed to see the outlines: the team every current holder is on. Null when
-    /// there are no holders, or when they are split across both teams and no single GlowTeam value
-    /// could exclude anybody.
-    /// </summary>
-    private Team? ResolveGlowAudienceTeam()
-    {
-        Team? team = null;
-
-        foreach (var slot in CachedXrayEnabledSlots)
-        {
-            // Controller is the one handle on this path the schema probe never checked, and
-            // IsValid alone would not reject an all-ones address on it either.
-            Trace($"pawnglow: reading Controller for holder slot {slot}");
-            if (Core.PlayerManager.GetPlayer(slot) is not { IsValid: true } holder ||
-                holder.Controller is not { } controller ||
-                !CSRollUtils.IsUsableHandle(controller))
-            {
-                continue;
-            }
-
-            if (team is null)
-            {
-                team = controller.Team;
-                continue;
-            }
-
-            if (team != controller.Team)
-            {
-                // Holders on both sides - any GlowTeam value here would reveal outlines to players
-                // who did not roll this. Drawing nothing is the correct call.
-                return null;
-            }
-        }
-
-        return team is Team.T or Team.CT ? team : null;
-    }
-
-    /// <summary>
-    /// Writes the glow properties, but only when they are not already what we want. The engine
-    /// resets these on respawn, so this is re-checked per tick rather than tracked in a set - and
-    /// the equality check keeps it to a network update only on the frames something actually
-    /// changed.
-    /// </summary>
-    private void ApplyPawnGlow(CCSPlayerPawn pawn, IPlayer target, Team audienceTeam)
-    {
-        TracePawnGlowStep("pawnglow: resolving Glow handle");
-        var glow = pawn.Glow;
-        if (!CSRollUtils.IsUsableHandle(glow))
-        {
-            return;
-        }
-
-        TracePawnGlowStep("pawnglow: reading current glow state");
-        var color = target.Controller is { IsValid: true, Team: Team.T } ? TerroristGlowColor : CounterTerroristGlowColor;
-
-        // Strategy-aware, so a phase that writes a different GlowTeam is not treated as already
-        // applied - and so the screen-highlight phase, which never touches GlowType, is not
-        // re-written on every one of the 64 ticks a second.
-        var desiredTeam = GlowNotifierStrategy == 1 ? -1 : (int)audienceTeam;
-        if (GlowNotifierStrategy == 2)
-        {
-            if (glow.EligibleForScreenHighlight)
-            {
-                return;
-            }
-        }
-        else if (glow.GlowType == GlowTypeOutline && glow.GlowTeam == desiredTeam && glow.GlowRange == GlowRangeUnits)
-        {
-            return;
-        }
-
-        // One notifier for one logical change, not five.
-        //
-        // This used to fire GlowColorOverrideUpdated, GlowRangeUpdated, GlowRangeMinUpdated and
-        // GlowTeamUpdated on the subobject AND then GlowUpdated on the pawn - five overlapping
-        // dirty-path notifications for a single edit. The live trace shows every one of those calls
-        // returning cleanly and the whole tick completing, with the server dying only afterwards,
-        // which points at the engine choking while it encodes the state we marked rather than at
-        // any call we make. Marking the same region dirty by five different paths in one frame is
-        // the most plausible way to do that. All the fields are written first, then the containing
-        // subobject is marked changed exactly once.
-        // The crash is solved: dropping the parent pawn.GlowUpdated() ended nine consecutive glow
-        // crashes, and all three notifier phases then ran clean. What remains is that nothing
-        // renders, which is a different problem with two candidate causes, cycled here.
-        //
-        // GlowTeam is the first. It is being set to the holder's team on an ENEMY pawn, on the
-        // assumption that the field means "who may see this glow". If it instead means "which team
-        // this glow belongs to", CS2 will decline to draw an enemy glow for the other side and the
-        // whole thing is silently filtered out. Phase 1 sets -1 (everyone) to find out; if outlines
-        // appear, the field is an audience filter and phase 3's holder-team value is the shippable
-        // version. If -1 also shows nothing, GlowTeam is not the problem.
-        var strategy = GlowNotifierStrategy;
-
-        if (strategy == 2)
-        {
-            // CS2's OWN through-wall outline - the teammate highlight players already see every
-            // round - is the screen-highlight system, not GlowType. EligibleForScreenHighlight has
-            // a real notifier, so it is replicated, and nothing in this plugin has ever set it.
-            // If glow proper is simply not drawn for enemies on this build, this is the field that
-            // does what the modifier actually wants.
-            TracePawnGlowStep("pawnglow: strategy 2 - EligibleForScreenHighlight");
-            glow.EligibleForScreenHighlight = true;
-            glow.EligibleForScreenHighlightUpdated();
-            TracePawnGlowStep("pawnglow: EligibleForScreenHighlight ok");
-            return;
-        }
-
-        TracePawnGlowStep("pawnglow: writing glow fields");
-        glow.GlowColorOverride = color;
-        glow.GlowRange = GlowRangeUnits;
-        glow.GlowRangeMin = 0;
-        glow.GlowTeam = strategy == 1 ? -1 : (int)audienceTeam;
-        glow.GlowType = GlowTypeOutline;
-
-        // Every networked member gets its own notifier. The parent pawn.GlowUpdated() is gone for
-        // good - it was the single call common to all nine glow crashes, and removing it is what
-        // stopped them.
-        TracePawnGlowStep($"pawnglow: strategy {strategy} - per-field notifiers, GlowTeam={glow.GlowTeam}, alpha={color.A}");
-        glow.GlowColorOverrideUpdated();
-        glow.GlowRangeUpdated();
-        glow.GlowRangeMinUpdated();
-        glow.GlowTeamUpdated();
-        glow.GlowTypeUpdated();
-
-        TracePawnGlowStep("pawnglow: per-field notifiers ok (parent GlowUpdated deliberately NOT called)");
-    }
-
-    /// <summary>Trace hook usable from the static glow writer above.</summary>
-    private void TracePawnGlowStep(string step) => Trace(step);
-
-    /// <summary>Turns the pawn outlines back off. Players do not glow in normal play, so "restore" means "off" rather than a saved value.</summary>
-    private void ClearPawnGlow()
-    {
-        foreach (var target in Core.PlayerManager.GetAllValidPlayers())
-        {
-            if (target.PlayerPawn is not { } pawn || !CSRollUtils.IsUsableHandle(pawn))
-            {
-                continue;
-            }
-
-            var glow = pawn.Glow;
-            if (!CSRollUtils.IsUsableHandle(glow) || glow.GlowType == 0)
-            {
-                continue;
-            }
-
-            glow.GlowRange = 0;
-            glow.GlowTeam = -1;
-            glow.GlowType = 0;
-            glow.GlowRangeUpdated();
-            glow.GlowTeamUpdated();
-            glow.GlowTypeUpdated();
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // Mechanism 1: radar spotting
+    // Radar spotting
     // ---------------------------------------------------------------------------------------
 
     /// <summary>
@@ -558,7 +186,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
     /// </summary>
     private void RefreshRadarSpotting()
     {
-        if (!Runtime.Config.Xray.RadarSpotting || !RadarAllowedThisActivation)
+        if (!Runtime.Config.Xray.RadarSpotting)
         {
             return;
         }
@@ -575,27 +203,19 @@ public abstract class GameModifierXrayBase : GameModifierBase
             {
                 if (viewerSlot != target.Slot)
                 {
-                    Trace($"radar: set bit viewer={viewerSlot} on slot {target.Slot} (bot={target.IsFakeClient}, connected={target.ConnectedTime}s)");
                     changed |= SetSpottedBit(pawn, viewerSlot, spotted: true);
-                    Trace($"radar: bit set viewer={viewerSlot} changed={changed}");
                 }
             }
 
             if (changed)
             {
-                // Separated from the write above deliberately. The write lands at an address the
-                // schema probe already verified; this is a native notifier that has to work out the
-                // field's network path for itself, and is the more likely of the two to be where an
-                // all-ones dereference comes from.
-                Trace($"radar: SpottedByMaskUpdated on slot {target.Slot}");
                 pawn.EntitySpottedState.SpottedByMaskUpdated();
-                Trace($"radar: SpottedByMaskUpdated ok on slot {target.Slot}");
             }
         }
     }
 
     /// <summary>Takes back every bit this modifier set, so a holder losing x-ray stops seeing the radar contacts immediately.</summary>
-    private void ClearRadarSpotting()
+    private void ClearRadarSpotting(IReadOnlyCollection<int> viewerSlots)
     {
         foreach (var target in Core.PlayerManager.GetAllValidPlayers())
         {
@@ -605,7 +225,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
             }
 
             var changed = false;
-            foreach (var viewerSlot in CachedXrayEnabledSlots)
+            foreach (var viewerSlot in viewerSlots)
             {
                 changed |= SetSpottedBit(pawn, viewerSlot, spotted: false);
             }
@@ -661,7 +281,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
     }
 
     // ---------------------------------------------------------------------------------------
-    // Mechanism 2: glow props
+    // Glow props
     // ---------------------------------------------------------------------------------------
 
     /// <summary>
@@ -759,10 +379,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
             return null;
         }
 
-        // Model and origin go in as spawn keyvalues so the prop is fully set up the moment it
-        // exists. Spawning it bare and calling SetModel afterwards is what produced
-        // "prop_dynamic at (0.000, 0.000, 0.000) has no model name!" and left it with no render
-        // bounds - which crashed the server on the first Teleport once glow was enabled.
+        // As keyvalues, not SetModel afterwards - see the class comment.
         using (var keyValues = new CEntityKeyValues())
         {
             keyValues.SetString("model", modelName);
@@ -774,11 +391,6 @@ public abstract class GameModifierXrayBase : GameModifierBase
         {
             Core.Logger.LogWarning("[CSRoll] XRAY slot {Slot}: {Role} was destroyed during DispatchSpawn.", slot, role);
             return null;
-        }
-
-        if (Runtime.Config.Xray.ClearIdentityFlagBit2 && prop.Identity is { IsValid: true } identity)
-        {
-            identity.Flags &= ~(uint)(1 << 2);
         }
 
         // Non-solid: these overlap the real player and must never physically collide with anyone.
@@ -800,9 +412,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
     /// bone-merged to the real pawn, and the visible glow prop bone-merged to the relay.
     ///
     /// The relay hop is the original author's, kept because their reason for it stands - a single
-    /// prop merged straight onto a pawn was observed vanishing after about a second. What is new is
-    /// that the chain no longer carries the parent GlowUpdated() notifier that was corrupting the
-    /// networked state and taking the following engine call down with it.
+    /// prop merged straight onto a pawn was observed vanishing after about a second.
     /// </summary>
     private void TryBuildGlowProp(IPlayer target, CCSPlayerPawn pawn)
     {
@@ -857,8 +467,7 @@ public abstract class GameModifierXrayBase : GameModifierBase
         glowProperties.GlowTeam = -1;
         glowProperties.GlowType = GlowTypeOutline;
 
-        // Per-field notifiers only. The parent GlowUpdated() is what crashed this feature nine
-        // times over, and it is deliberately absent - see the class comment.
+        // Per-field notifiers only, never the parent GlowUpdated() - see the class comment.
         glowProperties.GlowColorOverrideUpdated();
         glowProperties.GlowRangeUpdated();
         glowProperties.GlowRangeMinUpdated();

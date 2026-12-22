@@ -14,6 +14,9 @@ public abstract class GameModifierDamageMultiplier : GameModifierBase
 {
     protected abstract float GetDamageMultiplier();
 
+    /// <summary>Only gunfire is scaled - no knife, grenades or anything else.</summary>
+    protected virtual bool BulletsOnly => false;
+
     protected override void OnEnabled()
     {
         Core.GameHooks.Entities.TakeDamage.Pre += OnTakeDamage;
@@ -33,7 +36,7 @@ public abstract class GameModifierDamageMultiplier : GameModifierBase
         // too - not just damage actually dealt by an assigned player, which is the stated intent.
         // Bailing out here whenever there's no resolvable attacker keeps that scoped correctly.
         var attacker = CSRollUtils.GetPlayerFromEntityHandle(Core, ctx.Params.Info.Attacker);
-        if (attacker is null || !IsAssignedTo(attacker.Slot))
+        if (attacker is null || !IsAssignedTo(attacker.Slot) || (BulletsOnly && !CSRollUtils.IsBulletDamage(ctx.Params.Info.DamageType)))
         {
             return;
         }

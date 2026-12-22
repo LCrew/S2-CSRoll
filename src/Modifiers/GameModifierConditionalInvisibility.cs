@@ -147,6 +147,22 @@ public sealed class GameModifierConditionalInvisibility : GameModifierInvisibleB
         base.OnDisabled();
     }
 
+    /// <summary>Someone else still has it, so OnDisabled doesn't run - without this the player stayed invisible for the rest of the round.</summary>
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        base.OnSlotsRemoved(slots);
+
+        foreach (var player in PlayersIn(slots))
+        {
+            ResetRenderState(player);
+        }
+
+        foreach (var slot in slots)
+        {
+            ForgetSlot(slot);
+        }
+    }
+
     private bool IsSilent(int slot) =>
         !_lastSoundTime.TryGetValue(slot, out var last) ||
         Core.Engine.GlobalVars.CurrentTime - last >= Runtime.Config.ConditionalInvisibility.SoundCooldownSeconds;
@@ -336,9 +352,8 @@ public sealed class GameModifierConditionalInvisibility : GameModifierInvisibleB
         var state = alpha <= InvisibleAlpha ? "Invisible" : alpha >= VisibleAlpha ? "Visible" : "Fading";
         SetGauge(slot, new HudGauge("Concealment", state, concealment, Ready: alpha <= InvisibleAlpha));
 
-        // The center-HTML block stays off the surface while the roll's own reveal owns it (see
-        // ModifierRuntime.IsModifierHudSuppressed); the gauge above has no such conflict.
-        if (Runtime.IsModifierHudSuppressed)
+        // See GameModifierBase.WantsCentreText - the gauge above is published either way.
+        if (!WantsCentreText(slot))
         {
             return;
         }
@@ -438,12 +453,14 @@ public sealed class GameModifierConditionalInvisibility : GameModifierInvisibleB
     }
 
     /// <summary>Bug fix: this class's own per-slot cosmetic/timing dictionaries were only ever cleared in OnDisabled - a mid-round disconnect left stale entries a reconnecting player into the same slot could briefly inherit.</summary>
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
+    private void OnClientDisconnected(IOnClientDisconnectedEvent @event) => ForgetSlot(@event.PlayerId);
+
+    private void ForgetSlot(int slot)
     {
-        _lastSoundTime.Remove(@event.PlayerId);
-        _damageFlashUntil.Remove(@event.PlayerId);
-        _currentAlpha.Remove(@event.PlayerId);
-        _lastAlphaUpdateTime.Remove(@event.PlayerId);
-        _lastHtmlUpdateTime.Remove(@event.PlayerId);
+        _lastSoundTime.Remove(slot);
+        _damageFlashUntil.Remove(slot);
+        _currentAlpha.Remove(slot);
+        _lastAlphaUpdateTime.Remove(slot);
+        _lastHtmlUpdateTime.Remove(slot);
     }
 }

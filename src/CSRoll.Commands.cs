@@ -67,6 +67,7 @@ public partial class CSRoll
         _commandGuids.Add(Core.Command.RegisterCommand("memodifier", Debounce("memodifier", OnMeModifier), registerRaw: true, permission: AdminPermission, helpText: "<modifier name> - Apply a modifier scoped to just yourself, without affecting anyone else."));
         _commandGuids.Add(Core.Command.RegisterCommand("rolltestall", Debounce("rolltestall", OnRollTestAll), registerRaw: true, permission: AdminPermission, helpText: "[seconds] - Applies every registered modifier to you one at a time, announcing each on and off, so broken ones can be spotted. Run again to stop."));
         _commandGuids.Add(Core.Command.RegisterCommand("rollhelp", Debounce("rollhelp", OnRollHelp), registerRaw: true, helpText: "Prints every available CSRoll command."));
+        _commandGuids.Add(Core.Command.RegisterCommand("reroll", Debounce("reroll", OnReroll), registerRaw: true, helpText: "Swap this round's modifier for a new random one - better or worse. Once per match by default."));
         _commandGuids.Add(Core.Command.RegisterCommand("hud", Debounce("hud", OnHud), registerRaw: true, helpText: "Switch between the new CSRoll HUD and the centre-text HUD (needs the HUD addon). Remembered for next time."));
         _commandGuids.Add(Core.Command.RegisterCommand("hudstatus", Debounce("hudstatus", OnHudStatus), registerRaw: true, permission: AdminPermission, helpText: "Reports whether the custom HUD entity is live and who is using it."));
 
@@ -369,6 +370,25 @@ public partial class CSRoll
         }
     }
 
+    public void OnReroll(ICommandContext context)
+    {
+        if (context.Sender is not { IsValid: true } player)
+        {
+            return;
+        }
+
+        // On the main thread, like every other path that activates modifiers - see OnRandomRoundsReRoll.
+        var (slot, sessionId) = (player.Slot, player.SessionId);
+        Core.Scheduler.NextWorldUpdate(() =>
+        {
+            if (Core.PlayerManager.GetPlayer(slot) is { IsValid: true } current && current.SessionId == sessionId &&
+                Runtime.Reroll(current) is { } reply)
+            {
+                CSRollUtils.PrintTitleToChat(Core, current, reply);
+            }
+        });
+    }
+
     public void OnRollMode(ICommandContext context)
     {
         var current = Runtime.RollMode;
@@ -410,7 +430,7 @@ public partial class CSRoll
     }
 
     /// <summary>
-    /// Runs the real weighted picker many times over the per-player pool and prints each tier's share,
+    /// Runs the real weighted picker many times over the per-player pool and prints each kind's and tier's share,
     /// so the rarity weights can be checked without playing a few hundred rounds. Single picks only -
     /// cooldowns and incompatibilities, which shift a real roll a little, aren't simulated.
     /// </summary>
@@ -426,17 +446,27 @@ public partial class CSRoll
 
         var rarity = Config.Rarity;
         var counts = ModifierRarity.Tiers.ToDictionary(tier => tier, _ => 0);
+        var kinds = ModifierRarity.AllKinds.ToDictionary(kind => kind, _ => 0);
         var random = new Random();
         for (var i = 0; i < rolls; i++)
         {
-            counts[ModifierRarity.Resolve(ModifierRarity.PickWeighted(pool, rarity, random)!, rarity)]++;
+            var pick = ModifierRarity.PickWeighted(pool, rarity, random)!;
+            counts[ModifierRarity.Resolve(pick, rarity)]++;
+            kinds[ModifierRarity.KindOf(pick.Name)]++;
         }
 
         CSRollUtils.PrintTitleToChat(Core, context.Sender, $"{rolls} simulated picks{(rarity.Enabled ? "" : " (rarity is off - uniform)")}:");
+        var lines = ModifierRarity.AllKinds
+            .Select(kind => $"• {kind}: {100.0 * kinds[kind] / rolls:0.0}%  ({pool.Count(m => ModifierRarity.KindOf(m.Name) == kind)} modifiers, weight {ModifierRarity.Weight(kind, rarity):0.#})")
+            .ToList();
         foreach (var tier in ModifierRarity.Tiers.Reverse())
         {
             var members = pool.Count(m => ModifierRarity.Resolve(m, rarity) == tier);
-            var line = $"• {ModifierRarity.ChatToken(tier)}{ModifierRarity.Label(tier)}[default]: {100.0 * counts[tier] / rolls:0.0}%  ({members} modifiers, weight {ModifierRarity.Weight(tier, rarity):0.#})";
+            lines.Add($"• {ModifierRarity.ChatToken(tier)}{ModifierRarity.Label(tier)}[default]: {100.0 * counts[tier] / rolls:0.0}%  ({members} modifiers, weight {ModifierRarity.Weight(tier, rarity):0.#})");
+        }
+
+        foreach (var line in lines)
+        {
             if (context.Sender is { } sender)
             {
                 sender.SendChat(SwiftlyS2.Shared.Helper.Colored(line));

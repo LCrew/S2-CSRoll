@@ -127,58 +127,6 @@ public static partial class CSRollUtils
         CSWeaponType.WEAPONTYPE_TASER,
     ];
 
-    /// <summary>Removes every weapon of the given types from a player, returning the removed item names so the caller can restore them later via RestoreWeapons.</summary>
-    public static List<string> StripWeaponTypes(IPlayer player, HashSet<CSWeaponType> typesToStrip)
-    {
-        var removed = new List<string>();
-        if (player.PlayerPawn?.WeaponServices is not { IsValid: true } weaponServices)
-        {
-            return removed;
-        }
-
-        foreach (var weapon in weaponServices.MyValidWeapons.ToList())
-        {
-            var weaponType = weapon.PlayerWeaponVData?.As<CCSWeaponBaseVData>().WeaponType;
-            if (weaponType is not { } type || !typesToStrip.Contains(type))
-            {
-                continue;
-            }
-
-            // Bug fix: RemoveWeapon only detaches the weapon from the player - the underlying
-            // entity isn't destroyed, so it was left sitting on the ground as a live, pickup-able
-            // world entity (harmless for RandomLoadout/WalkingGrenadier, which only strip once per
-            // life, but WeaponRoulette re-strips every reroll and was littering the map with
-            // abandoned guns). Despawn() actually removes it.
-            removed.Add(weapon.DesignerName);
-            weaponServices.RemoveWeapon(weapon);
-
-            try
-            {
-                weapon.Despawn();
-            }
-            catch (InvalidOperationException)
-            {
-                // Bug fix: confirmed via live server logs (not a guess) - Despawn() throws "The
-                // entity instance is no longer valid" whenever RemoveWeapon's own detach already
-                // triggered the engine's cleanup for that weapon entity (observed for WeaponRoulette,
-                // which re-strips every reroll instead of once per life, making the race far more
-                // likely to hit than for RandomLoadout/WalkingGrenadier). Already-gone is the goal state
-                // Despawn() was trying to reach anyway, so this is not a real failure - but left
-                // uncaught, the exception propagated out of this whole method and up through every
-                // caller: OnPlayerSpawn (crashed the spawn hook), OnGameTick (crashed the tick,
-                // aborting mid-reroll before the new weapon was ever given - "landed on AWP but
-                // nothing came up"), and worst of all GameModifierBase.Activate() itself, where
-                // IsActive and AssignedSlots are set BEFORE OnEnabled() runs - an exception here left
-                // the modifier fully live and ticking while the caller's own follow-up
-                // (ModifierRuntime adding it to _activeModifiers) never ran, making it permanently
-                // invisible to !removemodifier(s). This one try/catch was the actual root cause of
-                // every remaining WeaponRoulette symptom.
-            }
-        }
-
-        return removed;
-    }
-
     /// <summary>A stripped weapon plus the ammo it had at the moment it was taken away, so it can be handed back in the same state rather than freshly topped up. ItemDefinitionIndex pins down WHICH weapon it actually was - see GiveNameForItemDefinition.</summary>
     public sealed record StrippedWeapon(string DesignerName, ushort ItemDefinitionIndex, int Clip1, int ReserveAmmo);
 
@@ -233,11 +181,10 @@ public static partial class CSRollUtils
     }
 
     /// <summary>
-    /// StripWeaponTypes, but also snapshots each weapon's ammo.
+    /// Removes every weapon of the given types from a player, returning them with their ammo.
     ///
-    /// Needed by anything that takes weapons away temporarily and gives them straight back: plain
-    /// RestoreWeapons re-gives via GiveItem, which hands over a weapon at full default ammo, so a
-    /// short disarm would silently double as a free full reload.
+    /// Needed by anything that takes weapons away temporarily and gives them back: GiveItem alone hands
+    /// over a weapon at full default ammo, so a short disarm would silently double as a free full reload.
     /// </summary>
     public static List<StrippedWeapon> StripWeaponTypesWithAmmo(IPlayer player, HashSet<CSWeaponType> typesToStrip)
     {
@@ -263,8 +210,7 @@ public static partial class CSRollUtils
             catch (Exception)
             {
                 // Some weapon types (knife especially) have no reserve slot to read - treat as zero
-                // rather than letting it escape and abort the whole strip, which is the failure mode
-                // StripWeaponTypes' own Despawn try/catch documents at length.
+                // rather than letting it escape and abort the whole strip.
             }
 
             removed.Add(new StrippedWeapon(weapon.DesignerName, TryGetItemDefinitionIndex(weapon), weapon.Clip1, reserve));
@@ -276,7 +222,10 @@ public static partial class CSRollUtils
             }
             catch (InvalidOperationException)
             {
-                // See StripWeaponTypes for the full explanation - already-gone is the goal state.
+                // RemoveWeapon only detaches the weapon, so without Despawn it stays on the ground. But the
+                // detach sometimes already cleaned the entity up, and Despawn then throws "The entity
+                // instance is no longer valid". Already gone is the goal state - and letting this escape
+                // aborted whole re-rolls and activations halfway (every early WeaponRoulette bug).
             }
         }
 
@@ -341,20 +290,6 @@ public static partial class CSRollUtils
         });
     }
 
-    /// <summary>Gives back a previously-stripped set of item names to a player (counterpart to StripWeaponTypes).</summary>
-    public static void RestoreWeapons(IPlayer player, IEnumerable<string> itemNames)
-    {
-        if (player.PlayerPawn?.ItemServices is not { IsValid: true } itemServices)
-        {
-            return;
-        }
-
-        foreach (var item in itemNames)
-        {
-            itemServices.GiveItem(item);
-        }
-    }
-
     /// <summary>Picks a random dead (non-alive) player on the given team, or null if everyone on that team is alive/absent.</summary>
     public static IPlayer? GetRandomDeadTeammate(ISwiftlyCore core, Team team)
     {
@@ -399,6 +334,59 @@ public static partial class CSRollUtils
         soundEvent.Recipients.AddAllPlayers();
         soundEvent.Emit();
     }
+
+    /// <summary>Two different players on different teams.</summary>
+    public static bool AreEnemies(IPlayer first, IPlayer second) =>
+        !IsSamePlayer(first, second) &&
+        first.Controller is { IsValid: true } firstController &&
+        second.Controller is { IsValid: true } secondController &&
+        firstController.Team != secondController.Team;
+
+    /// <summary>Heals a living player, up to their current max health. Health already above it is left alone.</summary>
+    public static void Heal(IPlayer player, int amount)
+    {
+        if (amount <= 0 || !player.IsAlive || player.PlayerPawn is not { IsValid: true } pawn || pawn.Health >= pawn.MaxHealth)
+        {
+            return;
+        }
+
+        pawn.Health = Math.Min(pawn.MaxHealth, pawn.Health + amount);
+        pawn.HealthUpdated();
+    }
+
+    /// <summary>Adds money, up to CS2's $16000 cap.</summary>
+    public static void AddMoney(IPlayer player, int amount)
+    {
+        if (player.Controller is { IsValid: true, InGameMoneyServices: { IsValid: true } money })
+        {
+            money.Account = Math.Min(MaxAccount, money.Account + amount);
+            money.AccountUpdated();
+        }
+    }
+
+    /// <summary>
+    /// Whites out a player's screen like a flashbang, without one - which takes all four blind fields (see
+    /// GameModifierFlashingBullets). Never cuts a longer flash short.
+    /// </summary>
+    public static void Blind(ISwiftlyCore core, IPlayer player, float seconds)
+    {
+        var now = core.Engine.GlobalVars.CurrentTime;
+        if (seconds <= 0f || player.PlayerPawn is not { IsValid: true } pawn || pawn.BlindUntilTime.Value > now + seconds)
+        {
+            return;
+        }
+
+        pawn.FlashDuration = seconds;
+        pawn.FlashDurationUpdated();
+
+        pawn.FlashMaxAlpha = 255f;
+        pawn.FlashMaxAlphaUpdated();
+
+        pawn.BlindStartTime.Value = now;
+        pawn.BlindUntilTime.Value = now + seconds;
+    }
+
+    private const int MaxAccount = 16000;
 
     /// <summary>DMG_BULLET/DMG_BUCKSHOT are the flags CS2 uses for gunfire damage (as opposed to DMG_SLASH for knives or DMG_BLAST for explosives) - confirmed via SwiftlyS2.CS2.dll's DamageTypes_t enum.</summary>
     public static bool IsBulletDamage(DamageTypes_t damageType) =>
@@ -585,6 +573,12 @@ public static partial class CSRollUtils
     public static void PrintTitleToChatColored(ISwiftlyCore core, SwiftlyS2.Shared.Players.IPlayer? player, string coloredMessage)
     {
         player?.SendChat($"{_titlePrefix}{SwiftlyS2.Shared.Helper.Colored(coloredMessage)}");
+    }
+
+    /// <summary>PrintTitleToChatColored for everyone.</summary>
+    public static void PrintTitleToChatAllColored(ISwiftlyCore core, string coloredMessage)
+    {
+        core.PlayerManager.SendChat($"{_titlePrefix}{SwiftlyS2.Shared.Helper.Colored(coloredMessage)}");
     }
 
     public static void PrintToChatAll(ISwiftlyCore core, string message)
@@ -1201,6 +1195,10 @@ public static partial class CSRollUtils
         var gameRules = core.EntitySystem.GetGameRules();
         return gameRules is { } rules && rules.WarmupPeriod;
     }
+
+    /// <summary>No round of this match has been finished yet.</summary>
+    public static bool IsFirstRound(ISwiftlyCore core) =>
+        core.EntitySystem?.GetGameRules() is { } rules && rules.TotalRoundsPlayed == 0;
 
     // Deliberately no GetModifierName<T>() helper here anymore: it used to instantiate `new T()`
     // to read the Name off another modifier class for IncompatibleModifiers lists. Any pair of

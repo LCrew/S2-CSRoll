@@ -9,6 +9,7 @@ public partial class CSRoll
 {
     private Guid _roundStartHookId;
     private Guid _roundEndHookId;
+    private Guid _playerDeathHookId;
     private float _lastRoundStartHandledTime = float.NegativeInfinity;
 
     // Bug fix: CS2 fires EventRoundStart twice in a row during the warmup-to-live-match transition
@@ -31,6 +32,8 @@ public partial class CSRoll
     {
         _roundStartHookId = Core.GameEvent.HookPost<EventRoundStart>(OnRoundStart);
         _roundEndHookId = Core.GameEvent.HookPost<EventRoundEnd>(OnRoundEnd);
+        // Pre: what the killer had when they got the kill, before Mimic's own death hook adds the steal.
+        _playerDeathHookId = Core.GameEvent.HookPre<EventPlayerDeath>(OnPlayerDeath);
         Core.Event.OnMapLoad += OnMapLoad;
     }
 
@@ -38,6 +41,7 @@ public partial class CSRoll
     {
         Core.GameEvent.Unhook(_roundStartHookId);
         Core.GameEvent.Unhook(_roundEndHookId);
+        Core.GameEvent.Unhook(_playerDeathHookId);
         Core.Event.OnMapLoad -= OnMapLoad;
     }
 
@@ -60,10 +64,27 @@ public partial class CSRoll
     {
         _lastRoundStartHandledTime = float.NegativeInfinity;
         Runtime.ResetMapRelativeTimeState();
+        Runtime.ResetMatchState();
+    }
+
+    private HookResult OnPlayerDeath(EventPlayerDeath @event)
+    {
+        if (@event.UserIdPlayer is { IsValid: true } victim && @event.AttackerPlayer is { IsValid: true } killer)
+        {
+            Runtime.TellVictimAboutKiller(victim, killer);
+        }
+
+        return HookResult.Continue;
     }
 
     public HookResult OnRoundStart(EventRoundStart @event)
     {
+        // The first round of a match - also after warmup ends or mp_restartgame, on the same map.
+        if (CSRollUtils.IsFirstRound(Core))
+        {
+            Runtime.ResetMatchState();
+        }
+
         if (Runtime.RandomRoundsEnabled)
         {
             var now = Core.Engine.GlobalVars.CurrentTime;
@@ -120,12 +141,7 @@ public partial class CSRoll
             // just re-hand out weapons - looks the same for one player or all of them), but WeaponRoulette
             // reported this as "spreads to the whole server and won't go away" - explicitly re-passing
             // each modifier's own current slots preserves its scope across this reapply.
-            foreach (var modifier in Runtime.ActiveModifiers.ToList())
-            {
-                var slots = modifier.AssignedSlots.ToList();
-                modifier.Deactivate();
-                modifier.Activate(slots);
-            }
+            Runtime.ReapplyActiveModifiers();
 
             ScheduleFreezeTimeBanner();
         }

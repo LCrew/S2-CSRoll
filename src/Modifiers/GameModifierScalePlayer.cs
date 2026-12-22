@@ -48,6 +48,22 @@ public abstract class GameModifierScalePlayer : GameModifierBase
         }
     }
 
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            ApplyScale(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots))
+        {
+            ResetScale(player);
+        }
+    }
+
     private HookResult OnPlayerSpawn(EventPlayerSpawn @event)
     {
         if (@event.UserIdPlayer is { IsValid: true } player && IsAssignedTo(player.Slot))
@@ -65,7 +81,8 @@ public abstract class GameModifierScalePlayer : GameModifierBase
             return;
         }
 
-        _cachedOriginalScale[player.Slot] = pawn.CBodyComponent?.SceneNode?.Scale ?? 1.0f;
+        // Only the first time: the scale carries over a respawn, and by then it's the one set here.
+        _cachedOriginalScale.TryAdd(player.Slot, pawn.CBodyComponent?.SceneNode?.Scale ?? 1.0f);
         pawn.SetScale(GetScale());
     }
 
@@ -76,7 +93,7 @@ public abstract class GameModifierScalePlayer : GameModifierBase
             return;
         }
 
-        var originalScale = _cachedOriginalScale.TryGetValue(player.Slot, out var cached) ? cached : 1.0f;
+        var originalScale = _cachedOriginalScale.TryRemove(player.Slot, out var cached) ? cached : 1.0f;
         pawn.SetScale(originalScale);
     }
 
@@ -89,13 +106,10 @@ public abstract class GameModifierScalePlayer : GameModifierBase
 
 /// <summary>
 /// Also sets max health to Config.SmallPlayers.MaxHealth (default 50, was previously untouched -
-/// smaller hitbox with normal 100 HP was pure upside, no trade-off) - applied/restored the same way
-/// GameModifierHealth does, since this class doesn't derive from that hierarchy (single inheritance
-/// already spent on GameModifierScalePlayer above).
+/// smaller hitbox with normal 100 HP was pure upside, no trade-off).
 /// </summary>
 public sealed class GameModifierSmallPlayers : GameModifierScalePlayer
 {
-    private readonly Dictionary<int, int> _cachedOriginalMaxHealth = [];
     private Guid _healthSpawnHookId;
 
     public GameModifierSmallPlayers()
@@ -109,18 +123,6 @@ public sealed class GameModifierSmallPlayers : GameModifierScalePlayer
     protected override float GetScale() => 0.5f;
 
     public override IReadOnlyDictionary<string, string>? DynamicTextTokens => new Dictionary<string, string> { ["hp"] = $"{Runtime.Config.SmallPlayers.MaxHealth}" };
-
-    protected override void OnRegistered()
-    {
-        base.OnRegistered();
-        Core.Event.OnClientDisconnected += OnClientDisconnected;
-    }
-
-    protected override void OnUnregistered()
-    {
-        Core.Event.OnClientDisconnected -= OnClientDisconnected;
-        base.OnUnregistered();
-    }
 
     protected override void OnEnabled()
     {
@@ -138,17 +140,26 @@ public sealed class GameModifierSmallPlayers : GameModifierScalePlayer
     {
         Core.GameEvent.Unhook(_healthSpawnHookId);
 
-        foreach (var slot in _cachedOriginalMaxHealth.Keys.ToList())
-        {
-            if (Core.PlayerManager.GetPlayer(slot) is { IsValid: true } player)
-            {
-                RestoreMaxHealth(player);
-            }
-        }
-
-        _cachedOriginalMaxHealth.Clear();
-
+        Runtime.MaxHealth.RemoveAll(this);
         base.OnDisabled();
+    }
+
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        base.OnSlotsAdded(slots);
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            ApplyMaxHealth(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        base.OnSlotsRemoved(slots);
+        foreach (var slot in slots)
+        {
+            Runtime.MaxHealth.Remove(this, slot);
+        }
     }
 
     private HookResult OnPlayerSpawn(EventPlayerSpawn @event)
@@ -161,39 +172,6 @@ public sealed class GameModifierSmallPlayers : GameModifierScalePlayer
         return HookResult.Continue;
     }
 
-    private void ApplyMaxHealth(IPlayer player)
-    {
-        if (player.PlayerPawn is not { IsValid: true } pawn)
-        {
-            return;
-        }
-
-        _cachedOriginalMaxHealth[player.Slot] = pawn.MaxHealth;
-
-        var health = Runtime.Config.SmallPlayers.MaxHealth;
-        pawn.MaxHealth = health;
-        pawn.MaxHealthUpdated();
-        pawn.Health = health;
-        pawn.HealthUpdated();
-    }
-
-    private void RestoreMaxHealth(IPlayer player)
-    {
-        if (player.PlayerPawn is not { IsValid: true } pawn)
-        {
-            return;
-        }
-
-        var originalMaxHealth = _cachedOriginalMaxHealth.TryGetValue(player.Slot, out var cached) ? cached : 100;
-        pawn.MaxHealth = originalMaxHealth;
-        pawn.MaxHealthUpdated();
-        pawn.Health = Math.Min(pawn.Health, originalMaxHealth);
-        pawn.HealthUpdated();
-    }
-
-    /// <summary>Bug fix: this class's own _cachedOriginalMaxHealth was only ever cleared in OnDisabled - a mid-round disconnect left a stale entry a reconnecting player into the same slot could briefly inherit.</summary>
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
-    {
-        _cachedOriginalMaxHealth.Remove(@event.PlayerId);
-    }
+    private void ApplyMaxHealth(IPlayer player) =>
+        Runtime.MaxHealth.Apply(this, player, Runtime.Config.SmallPlayers.MaxHealth);
 }

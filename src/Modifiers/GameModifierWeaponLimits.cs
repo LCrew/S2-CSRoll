@@ -14,7 +14,7 @@ namespace CSRoll.Modifiers;
 /// <summary>Strips a configurable set of weapon types from every player, giving replacement items back on disable.</summary>
 public abstract class GameModifierRemoveWeapons : GameModifierBase
 {
-    private readonly Dictionary<int, List<string>> _cachedItems = [];
+    private readonly Dictionary<int, List<CSRollUtils.StrippedWeapon>> _cachedItems = [];
     private readonly HashSet<int> _grantInProgress = [];
     private Guid _spawnHookId;
 
@@ -81,10 +81,33 @@ public abstract class GameModifierRemoveWeapons : GameModifierBase
         }
     }
 
+    protected override void OnSlotsAdded(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots).Where(p => p.IsAlive))
+        {
+            StripWeapons(player);
+        }
+    }
+
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var player in PlayersIn(slots))
+        {
+            ReturnWeapons(player);
+        }
+
+        foreach (var slot in slots)
+        {
+            _cachedItems.Remove(slot);
+        }
+    }
+
     private HookResult OnPlayerSpawn(EventPlayerSpawn @event)
     {
         if (@event.UserIdPlayer is { IsValid: true } player && IsAssignedTo(player.Slot))
         {
+            // What they carry into the new round is what they get back from here on.
+            _cachedItems.Remove(player.Slot);
             StripWeapons(player);
         }
 
@@ -124,8 +147,8 @@ public abstract class GameModifierRemoveWeapons : GameModifierBase
             ctx.SetReturn(AcquireResult.NotAllowedByProhibition);
             ctx.SetHookResult(HookResult.CancelOriginal);
 
-            // Diagnostic (confirmed harmless, not the missing-weapon cause - see StripWeaponTypes'
-            // own bug-fix note for the actual root cause): CS2 retries giving the default spawn
+            // Diagnostic (confirmed harmless, not the missing-weapon cause - see the Despawn note in
+            // StripWeaponTypesWithAmmo for the actual root cause): CS2 retries giving the default spawn
             // pistol many times per respawn, and every one of those attempts gets correctly blocked
             // here - gated behind DebugMode since this fires dozens of times per respawn otherwise.
             if (Runtime.DebugMode)
@@ -138,16 +161,18 @@ public abstract class GameModifierRemoveWeapons : GameModifierBase
     /// <summary>
     /// Protected (not private) so a subclass can re-run the strip+give cycle on demand - e.g.
     /// WeaponRoulette re-rolling mid-life - properly wrapped in the _grantInProgress guard, unlike
-    /// calling CSRollUtils.StripWeaponTypes/ItemServices.GiveItem directly would be (which would let
+    /// calling CSRollUtils.StripWeaponTypesWithAmmo/ItemServices.GiveItem directly would be (which would let
     /// this same class's own CanAcquire.Pre hook block the forced grant, per the bug-fix note on
     /// that hook above).
     /// </summary>
     protected void StripWeapons(IPlayer player)
     {
-        var removed = CSRollUtils.StripWeaponTypes(player, TypesToStrip);
+        // Only the first strip of a life holds the player's own weapons. WeaponRoulette strips again on
+        // every re-roll, and keeping that one instead gave back a roulette gun as "theirs".
+        var removed = CSRollUtils.StripWeaponTypesWithAmmo(player, TypesToStrip);
         if (removed.Count > 0)
         {
-            _cachedItems[player.Slot] = removed;
+            _cachedItems.TryAdd(player.Slot, removed);
         }
 
         _grantInProgress.Add(player.Slot);
@@ -167,13 +192,14 @@ public abstract class GameModifierRemoveWeapons : GameModifierBase
 
     private void ReturnWeapons(IPlayer player)
     {
-        if (!_cachedItems.TryGetValue(player.Slot, out var items))
+        if (!_cachedItems.Remove(player.Slot, out var items) || !player.IsAlive)
         {
             return;
         }
 
-        CSRollUtils.RestoreWeapons(player, items);
-        _cachedItems.Remove(player.Slot);
+        // The modifier's own guns go first, or the returned ones would find their slots taken.
+        CSRollUtils.StripWeaponTypesWithAmmo(player, TypesToStrip);
+        CSRollUtils.RestoreWeaponsWithAmmo(Core, player, items);
     }
 
     private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
@@ -239,6 +265,16 @@ public sealed class GameModifierRandomLoadout : GameModifierRemoveWeapons
         base.OnDisabled();
     }
 
+    protected override void OnSlotsRemoved(IReadOnlyCollection<int> slots)
+    {
+        foreach (var slot in slots)
+        {
+            ForgetLoadout(slot);
+        }
+
+        base.OnSlotsRemoved(slots);
+    }
+
     protected override void GiveReplacementWeapons(IPlayer player)
     {
         var itemServices = player.PlayerPawn?.ItemServices;
@@ -291,12 +327,14 @@ public sealed class GameModifierRandomLoadout : GameModifierRemoveWeapons
         }
     }
 
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
+    private void OnClientDisconnected(IOnClientDisconnectedEvent @event) => ForgetLoadout(@event.PlayerId);
+
+    private void ForgetLoadout(int slot)
     {
-        _mainWeaponName.Remove(@event.PlayerId);
-        _pistolName.Remove(@event.PlayerId);
-        _grenadeNames.Remove(@event.PlayerId);
-        _hasArmor.Remove(@event.PlayerId);
+        _mainWeaponName.Remove(slot);
+        _pistolName.Remove(slot);
+        _grenadeNames.Remove(slot);
+        _hasArmor.Remove(slot);
     }
 }
 

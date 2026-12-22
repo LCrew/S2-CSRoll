@@ -768,7 +768,7 @@ public sealed class GameModifierKamikazeChickens : GameModifierBase
             ? new HudGauge("Kamikaze Chickens", $"{remaining:0.0}s", 1f - Math.Clamp(remaining / cooldown, 0f, 1f))
             : new HudGauge("Kamikaze Chickens", "Ready · Inspect", 1f, Ready: true));
 
-        if (Runtime.IsModifierHudSuppressed)
+        if (!WantsCentreText(player.Slot))
         {
             return;
         }
